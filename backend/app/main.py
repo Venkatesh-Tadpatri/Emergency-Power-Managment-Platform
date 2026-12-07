@@ -16,6 +16,7 @@ from app.logging_config import configure_logging
 from app.services.telemetry import telemetry_bridge
 from app.services.alarm_disable import alarm_disable_worker
 from app.routers import (
+    alarm_config,
     alarms,
     auth,
     ats,
@@ -27,6 +28,7 @@ from app.routers import (
     monitored_assets,
     oncall,
     one_lines,
+    one_line_imports,
     panels,
     platform_settings,
     reports,
@@ -141,6 +143,7 @@ def record_client_error(error: ClientError):
     )
 
 app.include_router(resellers.router)
+app.include_router(alarm_config.router)
 app.include_router(auth.router)
 app.include_router(companies.router)
 app.include_router(sites.router)
@@ -156,6 +159,7 @@ app.include_router(reports.router)
 app.include_router(oncall.router)
 app.include_router(me.router)
 app.include_router(one_lines.router)
+app.include_router(one_line_imports.router)
 app.include_router(equipment_notes.router)
 app.include_router(telemetry.router)
 app.include_router(platform_settings.router)

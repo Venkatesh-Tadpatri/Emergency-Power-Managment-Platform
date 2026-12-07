@@ -4,6 +4,7 @@ import { useAuth } from "../../auth/LocalAuth";
 
 import { IconChevronsLeft } from "../common/Icons";
 import { useMe } from "../../queries/me";
+import { useCompany } from "../../queries/companies";
 import { useReseller } from "../../queries/resellers";
 import { HeaderProvider } from "./HeaderContext";
 import { Header } from "./Header";
@@ -23,7 +24,9 @@ export function AppShell() {
   const auth = useAuth();
   const navigate = useNavigate();
   const { data: me } = useMe(auth.isAuthenticated);
-  const { data: reseller } = useReseller(me?.role !== "superadmin" ? me?.reseller_id || undefined : undefined);
+  const { data: scopedCompany } = useCompany(me?.company_id || undefined);
+  const resellerId = me?.reseller_id || scopedCompany?.reseller_id;
+  const { data: reseller } = useReseller(me?.role !== "superadmin" ? resellerId || undefined : undefined);
   const [collapsed, setCollapsed] = useState(() => {
     try {
       return localStorage.getItem(SIDEBAR_COLLAPSED_KEY) === "1";
@@ -42,8 +45,7 @@ export function AppShell() {
       return next;
     });
   };
-  // Zitadel's ID token here doesn't carry name/email claims — `me` (from our own
-  // /api/me, backed by the UserInfo-endpoint fetch) is the reliable source.
+  // The stored session only carries the email; `me` (from /api/me) is the reliable source.
   const displayName = me?.display_name || me?.email || auth.user?.profile.name || auth.user?.profile.email;
   const displayEmail = me?.email || auth.user?.profile.email;
   const roleLabel = me ? (me.role && ROLE_LABEL[me.role]) || "No role assigned" : "Signed in";
@@ -76,9 +78,6 @@ export function AppShell() {
             <div className="user-name">{displayName || "Signed in"}</div>
             <div className="user-role">{roleLabel}</div>
           </div>
-          <button className="logout-btn" onClick={() => auth.signoutRedirect()}>
-            Log out
-          </button>
         </div>
       </div>
       <div className="main">

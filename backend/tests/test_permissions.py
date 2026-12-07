@@ -62,7 +62,7 @@ def fixtures(db):
 
 
 def test_superadmin_sees_everything(db, fixtures):
-    user = User(zitadel_sub="sub-1", email="a@x.com", role="superadmin")
+    user = User(email="a@x.com", role="superadmin")
     assert can_view_company(
         user, db, fixtures["company_b1"].id, fixtures["company_b1"].reseller_id
     )
@@ -71,7 +71,6 @@ def test_superadmin_sees_everything(db, fixtures):
 
 def test_reseller_admin_scoped_to_own_reseller(db, fixtures):
     user = User(
-        zitadel_sub="sub-2",
         email="b@x.com",
         role="reseller_admin",
         reseller_id=fixtures["reseller_a"].id,
@@ -86,7 +85,6 @@ def test_reseller_admin_scoped_to_own_reseller(db, fixtures):
 
 def test_company_admin_cannot_see_other_companies(db, fixtures):
     user = User(
-        zitadel_sub="sub-3",
         email="c@x.com",
         role="company_admin",
         company_id=fixtures["company_a1"].id,
@@ -101,7 +99,6 @@ def test_only_superadmin_can_change_systems_or_devices(db, fixtures):
     company = fixtures["company_a1"]
     for role in ("reseller_admin", "company_admin", "system_operator"):
         user = User(
-            zitadel_sub=f"write-{role}",
             email=f"{role}@x.com",
             role=role,
             reseller_id=company.reseller_id,
@@ -109,29 +106,28 @@ def test_only_superadmin_can_change_systems_or_devices(db, fixtures):
         )
         assert not can_write_system(user, db, company.id, company.reseller_id)
 
-    superadmin = User(zitadel_sub="write-superadmin", email="superadmin@x.com", role="superadmin")
+    superadmin = User(email="superadmin@x.com", role="superadmin")
     assert can_write_system(superadmin, db, company.id, company.reseller_id)
 
 
 def test_only_superadmin_and_own_reseller_admin_can_edit_one_line(fixtures):
     reseller_a = fixtures["reseller_a"]
     reseller_b = fixtures["reseller_b"]
-    superadmin = User(zitadel_sub="one-line-super", email="super@x.com", role="superadmin")
-    own_reseller_admin = User(zitadel_sub="one-line-own", email="own@x.com", role="reseller_admin", reseller_id=reseller_a.id)
-    other_reseller_admin = User(zitadel_sub="one-line-other", email="other@x.com", role="reseller_admin", reseller_id=reseller_b.id)
+    superadmin = User(email="super@x.com", role="superadmin")
+    own_reseller_admin = User(email="own@x.com", role="reseller_admin", reseller_id=reseller_a.id)
+    other_reseller_admin = User(email="other@x.com", role="reseller_admin", reseller_id=reseller_b.id)
 
     assert can_edit_one_line(superadmin, reseller_a.id)
     assert can_edit_one_line(own_reseller_admin, reseller_a.id)
     assert not can_edit_one_line(other_reseller_admin, reseller_a.id)
 
     for role in ("company_admin", "system_operator", "system_viewer"):
-        user = User(zitadel_sub=f"one-line-{role}", email=f"{role}@x.com", role=role)
+        user = User(email=f"{role}@x.com", role=role)
         assert not can_edit_one_line(user, reseller_a.id)
 
 
 def test_assigned_scope_operator_sees_only_assigned_systems(db, fixtures):
     user = User(
-        zitadel_sub="sub-4",
         email="d@x.com",
         role="system_operator",
         scope_type="assigned",
@@ -149,7 +145,7 @@ def test_assigned_scope_operator_sees_only_assigned_systems(db, fixtures):
 def test_assigned_site_grants_all_its_systems_but_not_other_sites(db, fixtures):
     site_a = fixtures["site_a"]
     site_b = fixtures["site_b"]
-    user = User(zitadel_sub="sub-site", email="site@x.com", role="system_operator", scope_type="assigned", company_id=fixtures["company_a1"].id)
+    user = User(email="site@x.com", role="system_operator", scope_type="assigned", company_id=fixtures["company_a1"].id)
     db.add(user)
     db.flush()
     from app.models.user import UserAssignedSite
@@ -162,7 +158,7 @@ def test_assigned_site_grants_all_its_systems_but_not_other_sites(db, fixtures):
 
 
 def test_unassigned_role_has_no_access(db, fixtures):
-    user = User(zitadel_sub="sub-5", email="e@x.com", role=None)
+    user = User(email="e@x.com", role=None)
     scope = get_scope(user, db)
     assert scope.assigned_system_ids == set()
     assert not can_view_system(user, db, fixtures["system_a1_1"])

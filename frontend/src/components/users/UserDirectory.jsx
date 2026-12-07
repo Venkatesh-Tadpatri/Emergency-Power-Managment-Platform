@@ -88,7 +88,7 @@ export function UserDirectory({
   const [lifecycle, setLifecycle] = useState(null);
   const lockedToCompany = !!companyId;
   const lockedToReseller = !lockedToCompany && !!resellerId;
-  // "assigned" = users with a role; "new" = no role yet (awaiting first login, or activated and waiting for access).
+  // New accounts remain here until first-time login, even when access was selected during creation.
   const [tab, setTab] = useState("assigned");
   const [roleFilter, setRoleFilter] = useState("all");
   const [statusFilter, setStatusFilter] = useState("all");
@@ -112,8 +112,8 @@ export function UserDirectory({
   };
 
   const scopedUsers = users.filter(inScope);
-  const assignedUsers = scopedUsers.filter((user) => !!user.role);
-  const newUsers = scopedUsers.filter((user) => !user.role);
+  const assignedUsers = scopedUsers.filter((user) => !!user.role && !["invited", "pending"].includes(user.account_state));
+  const newUsers = scopedUsers.filter((user) => !assignedUsers.includes(user));
   const isNewTab = tab === "new";
   const tabUsers = isNewTab ? newUsers : assignedUsers;
   const switchTab = (next) => { setTab(next); setRoleFilter("all"); setStatusFilter("all"); };
@@ -182,14 +182,14 @@ export function UserDirectory({
   return <>
     <div className="user-tabs" role="tablist" aria-label="User lists">
       <button type="button" role="tab" aria-selected={!isNewTab} className={!isNewTab ? "active" : ""} onClick={() => switchTab("assigned")}>
-        Users with access <span className="user-tab-count">{assignedUsers.length}</span>
+        Assigned users <span className="user-tab-count">{assignedUsers.length}</span>
       </button>
       <button type="button" role="tab" aria-selected={isNewTab} className={isNewTab ? "active" : ""} onClick={() => switchTab("new")}>
         New users <span className={`user-tab-count${newUsers.length ? " attention" : ""}`}>{newUsers.length}</span>
       </button>
     </div>
     {isNewTab && <p className="user-tab-hint">
-      Accounts with no role yet. <b>Awaiting first login</b> — the user still has to activate their account (Resend email or Delete if needed). <b>Ready for access</b> — the user has signed in; click <b>Assign Access</b> to give them a role.
+      Newly created accounts stay here until <b>first-time login</b> is completed, including accounts created with full site or customer access. <b>Awaiting first login</b> accounts can be resent or deleted; activated accounts without access are <b>Ready for access</b>.
     </p>}
     <div className="directory-toolbar user-directory-toolbar">
       <div className="directory-filters user-directory-filters">
@@ -216,7 +216,7 @@ export function UserDirectory({
       </div>
       {canManage && <button type="button" className="header-btn primary" onClick={() => setCreating(true)}>+ Create User</button>}
     </div>
-    <div className="directory-filter-count">{visibleUsers.length} of {tabUsers.length} {isNewTab ? "new users" : "users with access"}{isNewTab && newUsers.length ? ` · ${invitedCount} awaiting first login · ${readyCount} ready for access` : ""}</div>
+    <div className="directory-filter-count">{visibleUsers.length} of {tabUsers.length} {isNewTab ? "new users" : "assigned users"}{isNewTab && newUsers.length ? ` · ${invitedCount} awaiting first login · ${readyCount} ready for access` : ""}</div>
 
     <table className="data-table">
       <thead><tr>
@@ -227,7 +227,7 @@ export function UserDirectory({
       </tr></thead>
       <tbody>
         {loading && <tr><td colSpan={columnCount} className="table-loading-row">Loading users…</td></tr>}
-        {!loading && !visibleUsers.length && <tr><td colSpan={columnCount} className="table-loading-row">{filtersActive ? "No users match these filters." : isNewTab ? "No new users. Use + Create User to add one." : "No users with access yet."}</td></tr>}
+        {!loading && !visibleUsers.length && <tr><td colSpan={columnCount} className="table-loading-row">{filtersActive ? "No users match these filters." : isNewTab ? "No new users. Use + Create User to add one." : "No assigned users yet."}</td></tr>}
         {visibleUsers.map((user, index) => {
           // Activated accounts without a role are "Ready for access" on the New users tab.
           const status = isNewTab && user.account_state === "active" ? { label: "Ready for access", tone: "ready" } : (STATUS[user.account_state] || STATUS.active);
@@ -261,7 +261,7 @@ export function UserDirectory({
       users={users}
       onClose={() => setEditing(null)}
     />}
-    {creating && <CreateUserModal onCreated={() => switchTab("new")} companyId={companyId} resellerId={lockedToReseller ? resellerId : undefined} companies={companies} resellers={resellers} onClose={() => setCreating(false)} />}
+    {creating && <CreateUserModal onCreated={() => switchTab("new")} companyId={companyId} resellerId={lockedToReseller ? resellerId : undefined} companies={companies} resellers={resellers} users={users} roleOptions={lockedToCompany || lockedToReseller ? CUSTOMER_ROLES : ASSIGNABLE_ROLES} onClose={() => setCreating(false)} />}
     {lifecycle && <ConfirmDialog
       title={lifecycleCopy.title}
       message={lifecycleCopy.message}
@@ -462,14 +462,16 @@ function AccessPicker({ systems, systemIds, siteIds, onSystemsChange, onSitesCha
 /**
  * Admin creates an account. The user receives an "account created" email, then
  * activates it from the login page (First-time login → OTP → set password).
- * Access (role and scope) is assigned afterwards with Assign Access.
+ * Role and scope are saved with the invitation and become usable after the
+ * user completes First-time login.
  */
-function CreateUserModal({ companyId, resellerId, companies, resellers, onClose, onCreated }) {
+function CreateUserModal({ companyId, resellerId, companies, resellers, users = [], roleOptions = ASSIGNABLE_ROLES, onClose, onCreated }) {
   const toast = useToast();
   const createUser = useCreateUser();
   const [form, setForm] = useState({
     first_name: "", last_name: "", email: "", country: DEFAULT_COUNTRY, phone: "",
-    reseller_id: resellerId || "", company_id: companyId || "",
+    reseller_id: resellerId || "", company_id: companyId || "", role: "",
+    scope_type: "company_wide", system_ids: [], site_ids: [],
   });
   const [touched, setTouched] = useState({});
   const [submitted, setSubmitted] = useState(false);
@@ -481,6 +483,15 @@ function CreateUserModal({ companyId, resellerId, companies, resellers, onClose,
   const activeCompanies = companies.filter((item) => isActiveCustomer(item, resellers));
   const customerChoices = activeCompanies.filter((item) => !form.reseller_id || item.reseller_id === form.reseller_id);
   const showResellerPicker = !companyId && !resellerId;
+  const roleDef = ROLES.find((item) => item.value === form.role);
+  const needsReseller = roleDef?.needs === "reseller";
+  const needsCompany = !!roleDef?.needs.startsWith("company");
+  const needsScope = roleDef?.needs === "company+scope";
+  const wantsSystems = needsScope && form.scope_type === "assigned" && !!form.company_id;
+  const { data: companySystems } = useSystems(form.company_id || undefined, undefined, false, wantsSystems);
+  const { data: companySites } = useSites(form.company_id || undefined, { enabled: wantsSystems });
+  const activeSiteIds = new Set((companySites || []).filter((site) => site.status !== "archived").map((site) => site.id));
+  const availableSystems = (companySystems || []).filter((system) => activeSiteIds.has(system.site_id));
 
   const errors = Object.fromEntries(Object.entries({
     first_name: nameError(form.first_name, "First name"),
@@ -506,14 +517,26 @@ function CreateUserModal({ companyId, resellerId, companies, resellers, onClose,
   const submit = (event) => {
     event.preventDefault();
     setSubmitted(true);
-    if (Object.keys(errors).length || available === false || createUser.isPending) return;
+    if (Object.keys(errors).length || available === false || createUser.isPending || !form.role || (needsReseller && !form.reseller_id) || (needsCompany && !form.company_id)) return;
+    if (form.role === "reseller_admin") {
+      const existingAdmin = users.find((item) => item.role === "reseller_admin" && item.reseller_id === form.reseller_id);
+      if (existingAdmin) {
+        const resellerLabel = resellers.find((item) => item.id === form.reseller_id)?.name || "this reseller";
+        setServerError(`A Reseller Admin is already assigned for ${resellerLabel} (${existingAdmin.display_name || existingAdmin.email}).`);
+        return;
+      }
+    }
     const payload = {
       first_name: cleanName(form.first_name),
       last_name: cleanName(form.last_name),
       email: form.email.trim(),
       contact_number: formatPhone(form.country, form.phone),
       company_id: form.company_id || null,
-      reseller_id: form.company_id ? null : (form.reseller_id || null),
+      reseller_id: needsReseller ? (form.reseller_id || null) : null,
+      role: form.role,
+      scope_type: needsScope ? form.scope_type : null,
+      system_ids: wantsSystems ? form.system_ids.filter((id) => availableSystems.some((system) => system.id === id)) : [],
+      site_ids: wantsSystems ? form.site_ids.filter((id) => activeSiteIds.has(id)) : [],
     };
     createUser.mutate(payload, {
       onSuccess: (data) => {
@@ -536,7 +559,7 @@ function CreateUserModal({ companyId, resellerId, companies, resellers, onClose,
 
   return <Modal title="Create user" className="user-access-modal create-user-modal" onClose={() => !createUser.isPending && onClose()}>
     <p className="create-user-intro">
-      The user gets an email that their account was created. They then choose <b>First-time login</b> on the sign-in page, verify their email with a one-time code and set a password. Assign their access after they have signed in.
+      Assign the role and access now. The user receives an email, completes <b>First-time login</b>, and can use the assigned access as soon as they verify and sign in.
     </p>
     <form onSubmit={submit} noValidate>
       <div className="create-user-grid">
@@ -562,24 +585,40 @@ function CreateUserModal({ companyId, resellerId, companies, resellers, onClose,
         </div>
         {show("phone") && <small className="field-error">{show("phone")}</small>}
       </div>
-      {lockedCompany && <div className="form-row"><label>Customer</label><input value={lockedCompany.name} readOnly disabled /></div>}
-      {!companyId && showResellerPicker && <div className="form-row"><label>Reseller</label>
-        <select value={form.reseller_id} onChange={(event) => { set("reseller_id", event.target.value); set("company_id", ""); }}>
-          <option value="">None — platform level</option>
+      <div className="form-row"><label>Role *</label>
+        <select required value={form.role} onChange={(event) => {
+          const nextRole = event.target.value;
+          setForm((old) => ({ ...old, role: nextRole, scope_type: "company_wide", system_ids: [], site_ids: [], company_id: companyId || "", reseller_id: resellerId || "" }));
+          setServerError("");
+        }}>
+          <option value="">Select role...</option>
+          {roleOptions.map((item) => <option value={item.value} key={item.value}>{item.label}</option>)}
+        </select>
+      </div>
+      {lockedCompany && needsCompany && <div className="form-row"><label>Customer *</label><input value={lockedCompany.name} readOnly disabled /></div>}
+      {!companyId && showResellerPicker && (needsReseller || needsCompany) && <div className="form-row"><label>Reseller *</label>
+        <select required value={form.reseller_id} onChange={(event) => { set("reseller_id", event.target.value); set("company_id", ""); set("system_ids", []); set("site_ids", []); }}>
+          <option value="">Select reseller...</option>
           {resellers.filter((item) => item.status !== "archived").map((item) => <option value={item.id} key={item.id}>{item.name}</option>)}
         </select>
       </div>}
-      {!companyId && <div className="form-row"><label>Customer</label>
-        <select value={form.company_id} onChange={(event) => set("company_id", event.target.value)}>
-          <option value="">{resellerId || form.reseller_id ? "None — reseller level" : "None"}</option>
+      {!companyId && needsCompany && <div className="form-row"><label>Customer *</label>
+        <select required value={form.company_id} disabled={!form.reseller_id} onChange={(event) => { set("company_id", event.target.value); set("system_ids", []); set("site_ids", []); }}>
+          <option value="">{form.reseller_id ? "Select customer..." : "Select a reseller first..."}</option>
           {customerChoices.map((item) => <option value={item.id} key={item.id}>{item.name}</option>)}
         </select>
-        <small className="field-help">Which customer this person belongs to. Their role is chosen after they sign in.</small>
       </div>}
+      {needsScope && <div className="form-row"><label>Scope *</label>
+        <select value={form.scope_type} onChange={(event) => { set("scope_type", event.target.value); set("system_ids", []); set("site_ids", []); }}>
+          <option value="company_wide">Customer-wide (all systems)</option>
+          <option value="assigned">Selected sites and systems</option>
+        </select>
+      </div>}
+      {wantsSystems && <AccessPicker systems={availableSystems} systemIds={form.system_ids} siteIds={form.site_ids} onSystemsChange={(value) => set("system_ids", value)} onSitesChange={(value) => set("site_ids", value)} />}
       {serverError && <div className="reseller-save-error" role="alert">{serverError}</div>}
       <div className="modal-actions">
         <button type="button" className="header-btn" onClick={onClose} disabled={createUser.isPending}>Cancel</button>
-        <button type="submit" className="header-btn primary" disabled={createUser.isPending || available === false || checking}>{createUser.isPending ? "Creating…" : "Create & send email"}</button>
+        <button type="submit" className="header-btn primary" disabled={createUser.isPending || available === false || checking || !form.role || (needsReseller && !form.reseller_id) || (needsCompany && !form.company_id)}>{createUser.isPending ? "Creating…" : "Create & send email"}</button>
       </div>
     </form>
   </Modal>;

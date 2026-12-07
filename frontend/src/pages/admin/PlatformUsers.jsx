@@ -31,7 +31,7 @@ export function PlatformUsers() {
 
   return <>
     <p style={{ fontSize: 12, color: "var(--text-dim)", marginBottom: 16 }}>
-      Create accounts with <b>+ Create User</b>. The person is emailed, activates the account with <b>First-time login</b> on the sign-in page (one-time code, then a new password), and appears here as Active. Then use <b>Assign Access</b> to give them a role — this is the only way to create a Reseller Admin.
+      Create the account and assign its role and site access with <b>+ Create User</b>. The person is emailed and activates the account with <b>First-time login</b> (one-time code, then a new password). Their assigned access is ready as soon as they verify and sign in. This is also the only way to create a Reseller Admin.
     </p>
     <UserDirectory
       users={usersQuery.data || []}

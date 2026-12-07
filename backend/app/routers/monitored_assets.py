@@ -138,6 +138,9 @@ def create_asset(data: MonitoredAssetCreate, db: Session = Depends(get_db), user
         db.rollback()
         raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
     db.refresh(row)
+    if row.asset_type == "fuel_tank" and row.mqtt_topic:
+        from app.services.telemetry import telemetry_bridge
+        telemetry_bridge.activate_cached_fuel_topic(row.id, row.mqtt_topic)
     return row
 
 
@@ -189,6 +192,9 @@ def update_asset(asset_id: str, data: MonitoredAssetUpdate, db: Session = Depend
     except ValueError as exc:
         db.rollback()
         raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
+    if row.asset_type == "fuel_tank" and row.mqtt_topic:
+        from app.services.telemetry import telemetry_bridge
+        telemetry_bridge.activate_cached_fuel_topic(row.id, row.mqtt_topic)
     db.refresh(row)
     return row
 

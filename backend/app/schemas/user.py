@@ -9,7 +9,6 @@ from app.schemas.auth import clean_contact_number, clean_person_name
 class UserRead(BaseModel):
     model_config = ConfigDict(from_attributes=True)
     id: str
-    zitadel_sub: str | None = None
     email: str
     display_name: str | None = None
     role: str | None = None
@@ -29,7 +28,7 @@ class UserRead(BaseModel):
 
 
 class UserCreate(BaseModel):
-    """An admin creates the account; the user activates it via First-time login."""
+    """An admin creates the account and may preassign access before first login."""
     first_name: str = Field(min_length=1, max_length=64)
     last_name: str = Field(min_length=1, max_length=64)
     email: EmailStr
@@ -38,6 +37,10 @@ class UserCreate(BaseModel):
     # customer; reseller admins to one of their customers or their reseller.
     reseller_id: str | None = None
     company_id: str | None = None
+    role: Literal["reseller_admin", "company_admin", "system_operator", "system_viewer"] | None = None
+    scope_type: Literal["company_wide", "assigned"] | None = None
+    system_ids: list[str] = Field(default_factory=list)
+    site_ids: list[str] = Field(default_factory=list)
 
     @field_validator("first_name", "last_name")
     @classmethod

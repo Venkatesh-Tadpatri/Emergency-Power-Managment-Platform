@@ -55,7 +55,12 @@ def _can_manage_target(db: Session, user: User, target: User) -> bool:
 def _notify_created(target: User, inviter: User) -> tuple[bool, str]:
     name = " ".join(part for part in (target.first_name, target.last_name) if part) or target.display_name
     try:
-        sent = send_account_created_email(target.email, name, inviter.display_name or inviter.email)
+        sent = send_account_created_email(
+            target.email,
+            name,
+            inviter.display_name or inviter.email,
+            access_preassigned=target.role is not None,
+        )
     except EmailDeliveryError:
         return False, f"The account was created, but the email to {target.email} could not be sent. Use Resend email to try again."
     if not sent:
@@ -72,8 +77,7 @@ def check_email(email: str = Query(...), db: Session = Depends(get_db), user: Us
 
 @router.post("", response_model=UserCreateResult, status_code=status.HTTP_201_CREATED)
 def create_user(data: UserCreate, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
-    """Create an account and email the user. It stays 'invited' until they complete
-    First-time login (OTP + password); access is assigned after that."""
+    """Create an invited account, optionally saving its role and site/system access."""
     _require_admin(user)
     company_id, reseller_id = data.company_id, data.reseller_id
     if user.role == "company_admin":
@@ -94,6 +98,33 @@ def create_user(data: UserCreate, db: Session = Depends(get_db), user: User = De
     elif user.role != "superadmin":
         raise HTTPException(status.HTTP_403_FORBIDDEN, "choose the customer this user belongs to")
 
+    role = data.role
+    scope_type = None
+    if role == "reseller_admin":
+        if user.role != "superadmin":
+            raise HTTPException(status.HTTP_403_FORBIDDEN, "only superadmin can create reseller admins")
+        if company_id or not reseller_id:
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "a Reseller Admin must be assigned to a reseller, not a customer")
+        existing_admin = (
+            db.query(User)
+            .filter(User.role == "reseller_admin", User.reseller_id == reseller_id)
+            .first()
+        )
+        if existing_admin:
+            holder = existing_admin.display_name or existing_admin.email
+            raise HTTPException(status.HTTP_409_CONFLICT, f"A Reseller Admin is already assigned for this reseller ({holder}).")
+    elif role in ("company_admin", "system_operator", "system_viewer"):
+        if not company_id:
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "a customer must be selected for this role")
+        if role in ("system_operator", "system_viewer"):
+            scope_type = data.scope_type or "company_wide"
+    if role not in ("system_operator", "system_viewer") and (data.scope_type or data.system_ids or data.site_ids):
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "scope and site/system assignments require an operator or viewer role")
+
+    assigned_scope = role in ("system_operator", "system_viewer") and scope_type == "assigned"
+    if not assigned_scope and (data.system_ids or data.site_ids):
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "site/system assignments require selected-sites scope")
+
     email = str(data.email).strip().lower()
     if crud.get_user_by_email(db, email):
         raise HTTPException(status.HTTP_409_CONFLICT, "An account with this email already exists")
@@ -103,7 +134,8 @@ def create_user(data: UserCreate, db: Session = Depends(get_db), user: User = De
         last_name=data.last_name,
         display_name=f"{data.first_name} {data.last_name}",
         contact_number=data.contact_number,
-        role=None,
+        role=role,
+        scope_type=scope_type,
         reseller_id=reseller_id,
         company_id=company_id,
         account_state=INVITED,
@@ -114,7 +146,19 @@ def create_user(data: UserCreate, db: Session = Depends(get_db), user: User = De
         invited_by=user.display_name or user.email,
     )
     db.add(target)
-    db.commit()
+    try:
+        db.flush()
+        if assigned_scope:
+            crud.assign_systems(
+                db,
+                target,
+                UserAssignSystems(system_ids=data.system_ids, site_ids=data.site_ids),
+            )
+        else:
+            db.commit()
+    except ValueError as exc:
+        db.rollback()
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(exc)) from exc
     db.refresh(target)
     email_sent, message = _notify_created(target, user)
     return UserCreateResult(user=target, email_sent=email_sent, message=message)
@@ -197,7 +241,7 @@ def assign_role(
     if target.role == "superadmin":
         raise HTTPException(status.HTTP_403_FORBIDDEN, "superadmin accounts cannot be changed here")
     if target.account_state == INVITED:
-        raise HTTPException(status.HTTP_409_CONFLICT, "This user has not activated their account yet. Access can be assigned after their first login.")
+        raise HTTPException(status.HTTP_409_CONFLICT, "This user has not activated their account yet. Set their access when creating the account.")
     # Once a Reseller Admin is bound to a reseller, that role and reseller are fixed.
     if target.role == "reseller_admin" and target.reseller_id:
         if data.role != "reseller_admin" or data.reseller_id != target.reseller_id:

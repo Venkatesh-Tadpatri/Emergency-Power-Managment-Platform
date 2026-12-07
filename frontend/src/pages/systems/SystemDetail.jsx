@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { useNavigate, useParams } from "react-router-dom";
+import { useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { useAuth } from "../../auth/LocalAuth";
 import { SystemOperationsOverview } from "../../components/systems/SystemOperationsOverview";
 import { usePageHeader } from "../../components/layout/HeaderContext";
@@ -12,6 +12,7 @@ export function SystemDetail() {
   const auth = useAuth();
   const { systemId } = useParams();
   const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
   const { data: me } = useMe(auth.isAuthenticated);
   const { data: system } = useSystem(systemId);
   const { data: company } = useCompany(system?.company_id);
@@ -22,7 +23,8 @@ export function SystemDetail() {
   // but the operational details must not hide otherwise valid system devices.
   const { data: systemAts } = useSystemAts(systemId);
   const { data: systemGenerators } = useSystemGenerators(systemId);
-  const [view, setView] = useState("details");
+  const requestedView = searchParams.get("view");
+  const [view, setView] = useState(["details", "wizard", "result"].includes(requestedView) ? requestedView : "details");
   const canEditOneLine = ["superadmin", "reseller_admin"].includes(me?.role);
 
   useEffect(() => {

@@ -20,3 +20,6 @@ class AlarmRead(BaseModel):
     ack_at: datetime | None = None
     ack_comment: str | None = None
     cleared_at: datetime | None = None
+    source: str = "manual"
+    rule_key: str | None = None
+    device_id: str | None = None

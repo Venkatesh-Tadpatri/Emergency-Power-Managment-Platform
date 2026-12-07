@@ -2,7 +2,7 @@ import { useAuth } from "./LocalAuth";
 
 import { setAuthToken } from "../api/client";
 
-/** Keeps api/client.ts's bearer token in sync with the current OIDC session. */
+/** Keeps api/client.ts's bearer token in sync with the signed-in CPC session. */
 export function AuthTokenBridge() {
   const auth = useAuth();
   // Set this during render, before authenticated route children mount. Using an

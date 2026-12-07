@@ -32,8 +32,10 @@ def can_control_alarms(user: User, db: Session, system: System) -> bool:
 def status_payload(system: System, can_control: bool = False) -> dict:
     return {
         "disabled": system.alarms_disabled,
-        "disabled_at": system.alarms_disabled_at,
-        "disabled_until": system.alarms_disabled_until,
+        # SQL DateTime columns may come back naive even though all values are stored in UTC.
+        # Attach UTC before serialization so browsers convert them to the computer's local timezone.
+        "disabled_at": ensure_utc(system.alarms_disabled_at),
+        "disabled_until": ensure_utc(system.alarms_disabled_until),
         "indefinite": system.alarms_disabled_indefinitely,
         "reason": system.alarms_disabled_reason,
         "disabled_by_name": system.alarms_disabled_by_name,
@@ -105,8 +107,8 @@ def asset_payload(row: AssetAlarmDisable) -> dict:
         "record_key": row.record_key,
         "asset_name": row.asset_name,
         "disabled": True,
-        "disabled_at": row.disabled_at,
-        "disabled_until": row.disabled_until,
+        "disabled_at": ensure_utc(row.disabled_at),
+        "disabled_until": ensure_utc(row.disabled_until),
         "indefinite": row.indefinite,
         "reason": row.reason,
         "disabled_by_name": row.disabled_by_name,

@@ -1,6 +1,7 @@
 import json
+from types import SimpleNamespace
 
-from app.services.telemetry import map_payload, normalize_topic, topic_matches_base
+from app.services.telemetry import device_topic_bases, map_payload, normalize_topic, topic_matches_base
 
 
 def test_power_metrics_are_mapped_by_position():
@@ -72,3 +73,16 @@ def test_fuel_tank_payload_maps_level_and_gallons():
         "fuel_level_percent": 72.5,
         "fuel_volume_gallons": 1450,
     }
+
+
+def test_panel_number_fuel_topic_maps_level_and_gallons():
+    assert map_payload("TSTP03/FUEL", '{"metrics":[92,0]}') == {
+        "fuel_level_percent": 92,
+        "fuel_volume_gallons": 0,
+    }
+
+
+def test_monitored_asset_power_topic_does_not_break_latest_snapshot():
+    asset = SimpleNamespace(mqtt_topic="SERIAL/P01/F1", power_topic="SERIAL/P01/F1/POWER")
+
+    assert device_topic_bases(asset) == {"SERIAL/P01/F1", "SERIAL/P01/F1/POWER"}

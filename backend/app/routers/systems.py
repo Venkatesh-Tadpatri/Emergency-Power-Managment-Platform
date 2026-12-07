@@ -138,7 +138,15 @@ def clear_asset_alarm_disable(
 @router.get("/{system_id}/events", response_model=list[SystemEventRead])
 def list_system_events(system_id: str, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     _visible_system(db, user, system_id)
-    return db.query(SystemEvent).filter(SystemEvent.system_id == system_id).order_by(SystemEvent.occurred_at.desc()).limit(100).all()
+    events = db.query(SystemEvent).filter(SystemEvent.system_id == system_id).order_by(SystemEvent.occurred_at.desc()).limit(100).all()
+    return [{
+        "id": event.id,
+        "event_type": event.event_type,
+        "message": event.message,
+        "occurred_at": ensure_utc(event.occurred_at),
+        "actor_name": event.actor_name,
+        "reason": event.reason,
+    } for event in events]
 
 
 @router.patch("/{system_id}", response_model=SystemRead)

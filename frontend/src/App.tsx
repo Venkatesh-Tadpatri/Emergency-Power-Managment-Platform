@@ -5,14 +5,16 @@ import { AuthTokenBridge } from "./auth/AuthTokenBridge";
 import { AppShell } from "./components/layout/AppShell";
 import { ToastProvider } from "./components/common/Toast";
 import { PlatformUsers } from "./pages/admin/PlatformUsers";
-import { Callback } from "./pages/Callback";
 import { Dashboard } from "./pages/Dashboard";
 import { Landing } from "./pages/Landing";
 import { MapView } from "./pages/MapView";
 import { Profile } from "./pages/Profile";
 import { AlarmsList } from "./pages/alarms/AlarmsList";
+import { AlarmConfiguration } from "./pages/alarms/AlarmConfiguration";
 import { SiteAlarms } from "./pages/alarms/SiteAlarms";
-import { Analytics } from "./pages/analytics/Analytics";
+// Analytics is temporarily replaced by Trending. Keep the implementation available for later.
+// import { Analytics } from "./pages/analytics/Analytics";
+import { Trending } from "./pages/analytics/Trending";
 import { CompanyAlarms } from "./pages/companies/CompanyAlarms";
 import { ArchivedCompanies } from "./pages/companies/ArchivedCompanies";
 import { CompanyDashboard } from "./pages/companies/CompanyDashboard";
@@ -38,6 +40,7 @@ import { SystemDetail } from "./pages/systems/SystemDetail";
 import { AtsDetail, GeneratorDetail } from "./pages/systems/DeviceDetail";
 import { MonitoredAssetsPage } from "./pages/systems/MonitoredAssets";
 import { DeviceAdministration } from "./pages/admin/DeviceAdministration";
+// Reserved for a future release: import { OneLinePdfImport } from "./pages/admin/OneLinePdfImport";
 import { useMe } from "./queries/me";
 import { ForgotPasswordPage, LoginPage, ResetPasswordPage, VerifyEmailPage } from "./pages/auth/AuthPages";
 
@@ -47,7 +50,6 @@ export function App() {
       <ToastProvider>
         <AuthTokenBridge />
         <Routes>
-          <Route path="/callback" element={<Callback />} />
           <Route path="/login" element={<LoginPage />} />
           {/* Self-registration is closed: admins create accounts, users activate them via First-time login. */}
           <Route path="/register" element={<Navigate to="/login?mode=first-login" replace />} />
@@ -102,15 +104,20 @@ function PortalBootstrap() {
         <Route index element={<Dashboard />} />
         <Route path="map" element={<MapView />} />
         <Route path="alarms" element={<AlarmsList />} />
-        <Route path="analytics" element={<Analytics />} />
+        <Route path="alarm-configuration" element={<AlarmConfiguration />} />
+        {/* Analytics is temporarily disabled; Trending is the active telemetry view. */}
+        {/* <Route path="analytics" element={<Analytics />} /> */}
+        <Route path="trending" element={<TrendingAccess><Trending /></TrendingAccess>} />
         <Route path="users" element={<PlatformUsers />} />
         <Route path="settings" element={<Settings />} />
         <Route path="profile" element={<Profile />} />
         <Route path="device-administration" element={<SuperadminOnly><DeviceAdministration /></SuperadminOnly>} />
+        {/* Reserved for a future release: <Route path="one-line-pdf-import" element={<SuperadminOnly><OneLinePdfImport /></SuperadminOnly>} /> */}
 
         <Route path="resellers" element={<ResellersList />} />
         <Route path="resellers/archived" element={<ArchivedResellers />} />
         <Route path="resellers/:resellerId" element={<Navigate to="companies" replace />} />
+        <Route path="resellers/:resellerId/dashboard" element={<ResellerCompanies dashboard />} />
         <Route path="resellers/:resellerId/companies" element={<ResellerCompanies />} />
         <Route path="resellers/:resellerId/companies/archived" element={<ArchivedCompanies />} />
         <Route path="resellers/:resellerId/users" element={<ResellerUsers />} />
@@ -150,4 +157,10 @@ function SuperadminOnly({ children }: { children: React.ReactNode }) {
   const { data: me, isPending } = useMe(true);
   if (isPending) return <div className="center-screen">Checking access...</div>;
   return me?.role === "superadmin" ? children : <Navigate to="/" replace />;
+}
+
+function TrendingAccess({ children }: { children: React.ReactNode }) {
+  const { data: me, isPending } = useMe(true);
+  if (isPending) return <div className="center-screen">Checking access...</div>;
+  return ["superadmin", "reseller_admin", "company_admin"].includes(me?.role || "") ? children : <Navigate to="/" replace />;
 }

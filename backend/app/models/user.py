@@ -14,7 +14,6 @@ SCOPE_TYPES = ("company_wide", "assigned")
 class User(Base, UUIDPKMixin, TimestampMixin):
     __tablename__ = "users"
 
-    zitadel_sub: Mapped[str | None] = mapped_column(String(255), nullable=True, unique=True, index=True)
     email: Mapped[str] = mapped_column(String(255), nullable=False, unique=True, index=True)
     display_name: Mapped[str | None] = mapped_column(String(255))
     first_name: Mapped[str | None] = mapped_column(String(100))

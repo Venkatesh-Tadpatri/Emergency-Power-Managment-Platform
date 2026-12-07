@@ -71,6 +71,7 @@ export function Sidebar() {
   const canManageHierarchy = me?.permissions.manage_resellers || (auth.isAuthenticated && !me);
 
   const path = location.pathname;
+  const companySitesView = new URLSearchParams(location.search).get("view") === "sites";
   const navContext = useNavContext();
   const savedContextPath = navContext?.contextPath;
   // A sidebar click carries the context it was made from (reseller → customer → site → system) in
@@ -153,10 +154,12 @@ export function Sidebar() {
       {canManageHierarchy && (
         <NavItem icon={IconUsers} color="#db2777" label="Users" active={path === "/users"} onClick={() => go("/users")} />
       )}
+      {/* Reserved for a future release: {me?.role === "superadmin" && <NavItem icon={IconReport} color="#0e7490" label="One-Line PDF Import" active={path === "/one-line-pdf-import"} onClick={() => go("/one-line-pdf-import")} />} */}
       {usersResellerId && (
         <NavItem icon={IconUsers} color="#7c3aed" label="Reseller Users" active={path === `/resellers/${usersResellerId}/users`} onClick={() => go(`/resellers/${usersResellerId}/users`)} />
       )}
-      <NavItem icon={IconSettings} color="#64748b" label="Settings" active={path === "/settings"} onClick={() => go("/settings")} />
+      {me?.role && <NavItem icon={IconAlert} color="#ea580c" label="Alarm Configuration" active={path === "/alarm-configuration"} onClick={() => go(`/alarm-configuration${companyId ? `?company=${companyId}` : ""}`)} />}
+      {me?.role === "superadmin" && <NavItem icon={IconSettings} color="#64748b" label="Settings" active={path === "/settings"} onClick={() => go("/settings")} />}
     </div>
   );
 
@@ -203,22 +206,23 @@ export function Sidebar() {
         <div className="scope-subtitle">{company.address}</div>
         <div className="nav-section">
           <div className="nav-section-label">Overview</div>
-          <NavItem icon={IconDashboard} color="#4f46e5" label="Dashboard" active={path === `/companies/${companyId}`} onClick={() => go(`/companies/${companyId}`)} />
+          <NavItem
+            icon={IconDashboard}
+            color="#4f46e5"
+            label="Dashboard"
+            active={activeSiteId ? path === `/companies/${companyId}/sites/${activeSiteId}` : path === `/companies/${companyId}` && !companySitesView}
+            onClick={() => go(activeSiteId ? `/companies/${companyId}/sites/${activeSiteId}` : `/companies/${companyId}`)}
+          />
           <NavItem icon={IconMap} color="#2563eb" label="Map View" active={path.endsWith("/map")} onClick={() => go(`/companies/${companyId}/map`)} />
         </div>
         <div className="nav-section">
-          <div className="nav-section-label">{activeSiteId ? "Active Systems" : "Active Sites"}</div>
-          {!activeSiteId && (sites || []).filter((site) => site.status !== "archived").map((site) => (
-            <div key={site.id} className={`nav-item sys-nav-item${!borrowedContext && activeSiteId === site.id ? " active" : ""}`} onClick={() => navigate(`/companies/${companyId}/sites/${site.id}`)} title={site.name}>
-              <span className="sys-dot dot-green" />
-              <span className="sys-nav-name">{site.name}</span>
-            </div>
-          ))}
-          {!activeSiteId && <NavItem icon={IconMap} color="#64748b" label="Archived Sites" active={path === `/companies/${companyId}/sites/archived`} badge={(sites || []).filter((site) => site.status === "archived").length} onClick={() => go(`/companies/${companyId}/sites/archived`)} />}
+          <div className="nav-section-label">{activeSiteId ? "Active Systems" : "Portfolio"}</div>
+          {!activeSiteId && <NavItem icon={IconMap} color="#2563eb" label="Active Sites" active={path === `/companies/${companyId}` && companySitesView} onClick={() => navigate(`/companies/${companyId}?view=sites`)} />}
+          {!activeSiteId && <NavItem icon={IconMap} color="#64748b" label="Archived Sites" active={path === `/companies/${companyId}/sites/archived`} badge={(sites || []).filter((site) => site.status === "archived").length} onClick={() => navigate(`/companies/${companyId}/sites/archived`)} />}
           {activeSiteId && activeSystemsForNav.map((s) => (
             <div
               key={s.id}
-              className={`nav-item sys-nav-item${!borrowedContext && systemId === s.id ? " active" : ""}`}
+              className={`nav-item sys-nav-item${systemId === s.id ? " active" : ""}`}
               onClick={() => navigate(`/systems/${s.id}`)}
               title={s.name}
             >
@@ -232,7 +236,9 @@ export function Sidebar() {
           <div className="nav-section-label">Monitoring</div>
           <NavItem icon={IconAlert} color="#dc2626" label="Alarms" active={path.endsWith("/alarms")} badge={activeAlarms.length} onClick={() => go(activeSiteId ? `/companies/${companyId}/sites/${activeSiteId}/alarms` : `/companies/${companyId}/alarms`)} />
           <NavItem icon={IconPhone} color="#0e7490" label="On-Call" active={path.endsWith("/oncall")} onClick={() => go(`/companies/${companyId}/oncall`)} />
-          <NavItem icon={IconReport} color="#2563eb" label="Analytics" active={path === "/analytics"} onClick={() => go(`/analytics?companyId=${companyId}${activeSiteId ? `&siteId=${activeSiteId}` : ""}`)} />
+          {/* Analytics temporarily replaced by Trending; retain this code for later reactivation. */}
+          {/* <NavItem icon={IconReport} color="#2563eb" label="Analytics" active={path === "/analytics"} onClick={() => go(`/analytics?companyId=${companyId}${activeSiteId ? `&siteId=${activeSiteId}` : ""}`)} /> */}
+          {(["superadmin", "reseller_admin", "company_admin"] as string[]).includes(me?.role || "") && <NavItem icon={IconReport} color="#7c3aed" label="Trending" active={path === "/trending"} onClick={() => go(`/trending?${activeSiteId ? `siteId=${activeSiteId}&` : ""}${systemId ? `systemId=${systemId}` : ""}`)} />}
           <NavItem icon={IconReport} color="#0891b2" label="Reports" active={path.includes("/reports")} onClick={() => go(`/companies/${companyId}/reports`)} />
         </div>
         {(me?.permissions.manage_company_users || me?.role === "superadmin" || me?.role === "reseller_admin") && <div className="nav-section">
@@ -259,7 +265,13 @@ export function Sidebar() {
         <div className="scope-subtitle">Reseller Context</div>
         <div className="nav-section">
           <div className="nav-section-label">Overview</div>
-          <NavItem icon={IconDashboard} color="#4f46e5" label="Dashboard" active={path === "/"} onClick={() => navigate("/")} />
+          <NavItem
+            icon={IconDashboard}
+            color="#4f46e5"
+            label="Dashboard"
+            active={path === "/" || path === `/resellers/${resellerId}/dashboard`}
+            onClick={() => navigate(`/resellers/${resellerId}/dashboard`)}
+          />
           <NavItem icon={IconMap} color="#2563eb" label="Map View" active={path.endsWith("/map")} onClick={() => navigate(`/resellers/${resellerId}/map`)} />
         </div>
         <div className="nav-section">
@@ -311,7 +323,9 @@ export function Sidebar() {
       <div className="nav-section">
         <div className="nav-section-label">Monitoring</div>
         <NavItem icon={IconAlert} color="#dc2626" label="All Alarms" active={path === "/alarms"} onClick={() => navigate("/alarms")} />
-        <NavItem icon={IconReport} color="#2563eb" label="Analytics" active={path === "/analytics"} onClick={() => navigate("/analytics")} />
+        {/* Analytics temporarily replaced by Trending; retain this code for later reactivation. */}
+        {/* <NavItem icon={IconReport} color="#2563eb" label="Analytics" active={path === "/analytics"} onClick={() => navigate("/analytics")} /> */}
+        {(["superadmin", "reseller_admin", "company_admin"] as string[]).includes(me?.role || "") && <NavItem icon={IconReport} color="#7c3aed" label="Trending" active={path === "/trending"} onClick={() => navigate("/trending")} />}
       </div>
       {me?.role === "superadmin" && <div className="nav-section">
         <div className="nav-section-label">Administration</div>

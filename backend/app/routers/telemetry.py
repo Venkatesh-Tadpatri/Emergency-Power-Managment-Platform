@@ -1,3 +1,5 @@
+from datetime import datetime
+
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session
 
@@ -20,6 +22,8 @@ MAX_HISTORY_SYSTEMS = 50
 def telemetry_history(
     system_ids: str = Query(..., description="Comma-separated system IDs"),
     range: str = Query(default="24h", description=f"One of: {', '.join(RANGES)}"),
+    start: datetime | None = Query(default=None, description="Custom range start (ISO 8601)"),
+    end: datetime | None = Query(default=None, description="Custom range end (ISO 8601)"),
     device_id: str | None = Query(default=None, description="Limit to one generator/ATS"),
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
@@ -29,8 +33,14 @@ def telemetry_history(
     Systems the caller cannot see are silently dropped (same rule as the systems list), so a
     mixed request never leaks another tenant's data; asking only for invisible systems is a 404.
     """
-    if range not in RANGES:
+    if range != "custom" and range not in RANGES:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, f"range must be one of {', '.join(RANGES)}")
+    if (start is None) != (end is None):
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "start and end must be supplied together")
+    if range == "custom" and (start is None or end is None):
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "custom range requires start and end")
+    if start is not None and end is not None and start >= end:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "start must be before end")
     requested = [item.strip() for item in system_ids.split(",") if item.strip()]
     if not requested:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "system_ids is required")
@@ -58,7 +68,7 @@ def telemetry_history(
         if not devices:
             raise HTTPException(status.HTTP_404_NOT_FOUND, "device not found")
     try:
-        return device_history(devices, range)
+        return device_history(devices, range, start, end)
     except HistoryUnavailable as exc:
         raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, str(exc)) from exc
 

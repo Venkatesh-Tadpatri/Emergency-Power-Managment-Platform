@@ -236,7 +236,6 @@ export interface OnCallShift {
 
 export interface Me {
   id: string;
-  zitadel_sub?: string | null;
   email: string;
   display_name?: string | null;
   role: string | null;
@@ -260,7 +259,6 @@ export interface Me {
 
 export interface AppUser {
   id: string;
-  zitadel_sub?: string | null;
   email: string;
   display_name?: string | null;
   role: string | null;

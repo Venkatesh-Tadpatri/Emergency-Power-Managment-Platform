@@ -6,7 +6,7 @@ export const api = axios.create({
   timeout: 20_000,
 });
 
-// Set from AuthTokenBridge (src/auth/AuthTokenBridge.tsx) whenever the OIDC
+// Set from AuthTokenBridge (src/auth/AuthTokenBridge.tsx) whenever the CPC
 // access token changes, so every axios call carries a fresh bearer token
 // without each call site needing to know about auth.
 let currentToken: string | null = null;

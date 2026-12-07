@@ -98,6 +98,34 @@ def settings_overview(
 
     users_by_role = dict(db.query(User.role, func.count(User.id)).group_by(User.role).all())
 
+    # Inventory is the active hierarchy, not merely rows whose own archive flag
+    # is clear. A child under an archived reseller/customer/site is inactive too.
+    active_resellers = count(Reseller, Reseller.status != "archived")
+    active_customers = (
+        db.query(func.count(Customer.id))
+        .join(Reseller, Customer.reseller_id == Reseller.id)
+        .filter(Customer.status != "archived", Reseller.status != "archived")
+        .scalar() or 0
+    )
+    active_sites = (
+        db.query(func.count(Site.id))
+        .join(Customer, Site.customer_id == Customer.id)
+        .join(Reseller, Customer.reseller_id == Reseller.id)
+        .filter(Site.status != "archived", Customer.status != "archived", Reseller.status != "archived")
+        .scalar() or 0
+    )
+    active_systems = (
+        db.query(func.count(System.id))
+        .join(Site, System.site_id == Site.id)
+        .join(Customer, System.company_id == Customer.id)
+        .join(Reseller, Customer.reseller_id == Reseller.id)
+        .filter(
+            System.archived.is_(False), Site.status != "archived",
+            Customer.status != "archived", Reseller.status != "archived",
+        )
+        .scalar() or 0
+    )
+
     warnings: list[str] = []
     if settings.local_auth_enabled and _is_default("local_auth_secret"):
         warnings.append("LOCAL_AUTH_SECRET is still the default value — set a unique secret before production.")
@@ -116,10 +144,10 @@ def settings_overview(
         "app": {"name": "Critical Power Command", "api_version": "0.1.0"},
         "warnings": warnings,
         "inventory": {
-            "resellers": count(Reseller, Reseller.status != "archived"),
-            "customers": count(Customer, Customer.status != "archived"),
-            "sites": count(Site, Site.status != "archived"),
-            "systems": count(System, System.archived.is_(False)),
+            "resellers": active_resellers,
+            "customers": active_customers,
+            "sites": active_sites,
+            "systems": active_systems,
             "active_alarms": count(Alarm, Alarm.status == "active"),
         },
         "users": {
@@ -151,8 +179,6 @@ def settings_overview(
         "auth": {
             "local_auth_enabled": settings.local_auth_enabled,
             "local_secret_is_default": _is_default("local_auth_secret"),
-            "zitadel_issuers": list(dict.fromkeys(settings.zitadel_issuer_list)),
-            "zitadel_client_configured": bool(settings.zitadel_client_id),
             "access_token_minutes": settings.access_token_minutes,
             "otp_expiry_minutes": settings.otp_expiry_minutes,
             "otp_resend_cooldown_seconds": settings.otp_resend_cooldown_seconds,

@@ -1,9 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import { ActivityIndicator, Alert, Animated, FlatList, ImageBackground, Linking, Modal, Pressable, RefreshControl, SafeAreaView, ScrollView, StatusBar, StyleSheet, Text, TextInput, View } from "react-native";
-import * as AuthSession from "expo-auth-session";
-import * as WebBrowser from "expo-web-browser";
 import { createAts, createGenerator, getAlarms, getAllAts, getAllGenerators, getAllPanels, getAts, getCompanies, getGenerators, getMe, getOnCall, getPanels, getReports, getResellers, getSites, getSystems } from "./src/api";
-import { clearToken, exchangeAuthorizationCode, readToken, redirectUri } from "./src/auth";
+import { clearToken, readToken, saveToken } from "./src/auth";
+import { AuthScreen } from "./src/AuthScreen";
 import { CpcLogo } from "./src/CpcLogo";
 import { Landing } from "./src/Landing";
 import { Customers, CustomerDetail, PlatformUsers, Resellers, ResellerDetail, SiteDetail, UserDetail } from "./src/AdminLists";
@@ -15,9 +14,6 @@ import { roleName } from "./src/roles";
 import { resolveAtsTelemetry, resolveGeneratorTelemetry } from "./src/telemetry";
 import { ThemeProvider, useTheme } from "./src/theme";
 
-const clientId = process.env.EXPO_PUBLIC_ZITADEL_CLIENT_ID;
-WebBrowser.maybeCompleteAuthSession();
-
 const SCREEN_TITLES = { home: "Dashboard", systems: "Systems", alarms: "All Alarms", analytics: "Analytics", reports: "Reports", resellers: "Resellers", customers: "Customers", users: "Users", profile: "Settings" };
 
 export default function App() {
@@ -28,34 +24,39 @@ function AppInner() {
   const { theme } = useTheme();
   const styles = makeStyles(theme);
   const [token, setToken] = useState(null), [me, setMe] = useState(null), [systems, setSystems] = useState([]), [alarms, setAlarms] = useState([]), [reports, setReports] = useState([]), [onCall, setOnCall] = useState([]);
+  const [showLogin, setShowLogin] = useState(false);
   const [screen, setScreen] = useState("home"), [stack, setStack] = useState([]), [drawerOpen, setDrawerOpen] = useState(false), [loading, setLoading] = useState(true), [refreshing, setRefreshing] = useState(false);
   const push = (type, data) => setStack((s) => [...s, { type, data }]);
   const pop = () => setStack((s) => s.slice(0, -1));
   const navigate = (nextScreen) => { setScreen(nextScreen); setStack([]); setDrawerOpen(false); };
-  const discovery = AuthSession.useAutoDiscovery(process.env.EXPO_PUBLIC_ZITADEL_AUTHORITY || "https://invalid.local");
-  const [request, response, promptAsync] = AuthSession.useAuthRequest({ clientId, redirectUri, responseType: AuthSession.ResponseType.Code, scopes: ["openid", "profile", "email"], usePKCE: true, extraParams: { prompt: "login" } }, discovery);
 
   const load = async (accessToken = token) => {
     if (!accessToken) return;
     const profile = await getMe(accessToken);
-    const [nextSystems, nextAlarms, nextReports, nextOnCall] = await Promise.all([
+    setMe(profile);
+    const [nextSystems, nextAlarms, nextReports, nextOnCall] = await Promise.allSettled([
       getSystems(accessToken),
       getAlarms(profile, accessToken),
       getReports(accessToken, profile.company_id, profile.role === "superadmin"),
       getOnCall(profile.company_id, accessToken),
     ]);
-    setMe(profile); setSystems(nextSystems); setAlarms(nextAlarms); setReports(nextReports); setOnCall(nextOnCall);
+    if (nextSystems.status === "fulfilled") setSystems(nextSystems.value);
+    if (nextAlarms.status === "fulfilled") setAlarms(nextAlarms.value);
+    if (nextReports.status === "fulfilled") setReports(nextReports.value);
+    if (nextOnCall.status === "fulfilled") setOnCall(nextOnCall.value);
   };
 
   useEffect(() => { readToken().then(setToken).finally(() => setLoading(false)); }, []);
-  useEffect(() => { if (token) load().catch((error) => Alert.alert("Connection error", error.message)); }, [token]);
-  useEffect(() => { if (response?.type === "success" && request && discovery) exchangeAuthorizationCode(response, request, discovery).then(setToken).catch((error) => Alert.alert("Sign-in failed", error.message)); }, [response, request, discovery]);
+  useEffect(() => { if (token) load().catch(async (error) => { if (error.status === 401) { await clearToken(); setToken(null); setMe(null); } else Alert.alert("Connection error", error.message); }); }, [token]);
 
   const refresh = async () => { setRefreshing(true); try { await load(); } catch (error) { Alert.alert("Refresh failed", error.message); } finally { setRefreshing(false); } };
   const isSuperAdmin = me?.role === "superadmin";
+  const isResellerAdmin = me?.role === "reseller_admin";
 
   if (loading) return <Loading />;
-  if (!token) return <Landing disabled={!request || !discovery} onSignIn={() => promptAsync()} />;
+  if (!token) return showLogin
+    ? <AuthScreen onBack={() => setShowLogin(false)} onAuthenticated={async (nextToken, email) => { await getMe(nextToken); await saveToken(nextToken, email); setToken(nextToken); }} />
+    : <Landing onSignIn={() => setShowLogin(true)} />;
   if (stack.length) return <DetailScreen frame={stack[stack.length - 1]} token={token} onBack={pop} onPush={push} isSuperAdmin={isSuperAdmin} />;
 
   return (
@@ -67,7 +68,9 @@ function AppInner() {
         <Text style={styles.headerTitle}>{SCREEN_TITLES[screen]}</Text>
       </View>
       <View style={styles.body}>
-        {screen === "home" && <Home me={me} systems={systems} alarms={alarms} reports={reports} onCall={onCall} refresh={refresh} refreshing={refreshing} isSuperAdmin={isSuperAdmin} token={token} onViewAlarms={() => navigate("alarms")} onNavigate={navigate} />}
+        {screen === "home" && (isResellerAdmin && me?.reseller_id
+          ? <ResellerDetail reseller={{ id: me.reseller_id, name: "Active Customers" }} token={token} onOpenCustomer={(customer) => push("customerDetail", customer)} />
+          : <Home me={me} systems={systems} alarms={alarms} reports={reports} onCall={onCall} refresh={refresh} refreshing={refreshing} isSuperAdmin={isSuperAdmin} token={token} onViewAlarms={() => navigate("alarms")} onNavigate={navigate} />)}
         {screen === "systems" && <Systems systems={systems} onOpen={(s) => push("systemDetail", s)} refresh={refresh} refreshing={refreshing} isSuperAdmin={isSuperAdmin} token={token} />}
         {screen === "alarms" && <Alarms alarms={alarms} refresh={refresh} refreshing={refreshing} />}
         {screen === "reports" && <Reports reports={reports} onCall={onCall} refresh={refresh} refreshing={refreshing} />}
@@ -77,7 +80,7 @@ function AppInner() {
         {screen === "users" && <PlatformUsers token={token} isSuperAdmin={isSuperAdmin} onOpen={(u) => push("userDetail", u)} />}
         {screen === "profile" && <Profile me={me} onSignOut={() => clearToken().then(() => { setToken(null); setMe(null); navigate("home"); })} />}
       </View>
-      <Drawer visible={drawerOpen} screen={screen} isSuperAdmin={isSuperAdmin} onSelect={navigate} onClose={() => setDrawerOpen(false)} />
+      <Drawer visible={drawerOpen} screen={screen} isSuperAdmin={isSuperAdmin} isResellerAdmin={isResellerAdmin} onSelect={navigate} onClose={() => setDrawerOpen(false)} />
     </SafeAreaView>
   );
 }

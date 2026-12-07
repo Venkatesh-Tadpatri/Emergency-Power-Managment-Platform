@@ -7,7 +7,12 @@ from app.models.base import Base, TimestampMixin, UUIDPKMixin
 
 
 class Alarm(Base, UUIDPKMixin, TimestampMixin):
-    """Display-only demo alarm record. No detection engine behind it this milestone."""
+    """An alarm record.
+
+    ``source`` is ``"rule"`` for alarms raised by the configurable alarm engine (see
+    app.services.alarm_engine), which also records the ``rule_key`` and ``device_id`` that raised it;
+    seeded/demo records keep ``"manual"``.
+    """
 
     __tablename__ = "alarms"
 
@@ -21,5 +26,8 @@ class Alarm(Base, UUIDPKMixin, TimestampMixin):
     ack_at: Mapped[datetime | None] = mapped_column(DateTime)
     ack_comment: Mapped[str | None] = mapped_column(String(1000))
     cleared_at: Mapped[datetime | None] = mapped_column(DateTime)
+    source: Mapped[str] = mapped_column(String(20), default="manual", server_default="manual", nullable=False)
+    rule_key: Mapped[str | None] = mapped_column(String(64))
+    device_id: Mapped[str | None] = mapped_column(String(36))
 
     system: Mapped["System"] = relationship()

@@ -346,15 +346,14 @@ def seed(db: Session) -> None:
                 )
             )
 
-    # Bootstrapped Zitadel admin -> local superadmin, per docker-compose.yml's
-    # ZITADEL_FIRSTINSTANCE_* vars and scripts/bootstrap_zitadel.py.
-    if settings.superadmin_zitadel_sub:
-        admin = db.query(User).filter(User.zitadel_sub == settings.superadmin_zitadel_sub).one_or_none()
+    # First Super Admin: only when the database has none. The account starts in the "invited" state,
+    # so its owner activates it with First-time login (email code, then set a password).
+    if settings.superadmin_email and db.query(User).filter(User.role == "superadmin").first() is None:
+        admin = db.query(User).filter(User.email == settings.superadmin_email.strip().lower()).one_or_none()
         if admin is None:
-            admin = User(zitadel_sub=settings.superadmin_zitadel_sub, email=settings.superadmin_email)
+            admin = User(email=settings.superadmin_email.strip().lower(), account_state="invited")
             db.add(admin)
-        admin.email = settings.superadmin_email
-        admin.display_name = "Superadmin"
+        admin.display_name = admin.display_name or settings.superadmin_display_name
         admin.role = "superadmin"
         admin.is_active = True
 

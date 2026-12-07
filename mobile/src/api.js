@@ -1,24 +1,50 @@
 const API_BASE = process.env.EXPO_PUBLIC_API_BASE?.replace(/\/$/, "");
 
+export class ApiError extends Error {
+  constructor(message, status) { super(message); this.name = "ApiError"; this.status = status; }
+}
+
 export async function api(path, token, options = {}) {
   if (!API_BASE) throw new Error("EXPO_PUBLIC_API_BASE is not configured");
 
-  const response = await fetch(`${API_BASE}${path}`, {
-    ...options,
-    headers: {
-      Accept: "application/json",
-      ...(options.body ? { "Content-Type": "application/json" } : {}),
-      ...(token ? { Authorization: `Bearer ${token}` } : {}),
-      ...options.headers,
-    },
-  });
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 20_000);
+  let response;
+  try {
+    response = await fetch(`${API_BASE}${path}`, {
+      ...options,
+      signal: controller.signal,
+      headers: {
+        Accept: "application/json",
+        ...(options.body ? { "Content-Type": "application/json" } : {}),
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        ...options.headers,
+      },
+    });
+  } catch (error) {
+    if (error?.name === "AbortError") throw new ApiError("The CPC server did not respond within 20 seconds. Check your connection and try again.");
+    throw new ApiError("Could not connect to the CPC server. Check your internet connection and try again.");
+  } finally {
+    clearTimeout(timeout);
+  }
 
   if (!response.ok) {
     const body = await response.json().catch(() => ({}));
-    throw new Error(body.detail || "The request could not be completed.");
+    const detail = Array.isArray(body.detail) ? body.detail.map((item) => item.msg).join("; ") : body.detail;
+    const gatewayMessage = response.status === 502 || response.status === 503 || response.status === 504
+      ? "The CPC server is temporarily unavailable. Please try again in a moment."
+      : "The request could not be completed.";
+    throw new ApiError(detail || gatewayMessage, response.status);
   }
   return response.status === 204 ? null : response.json();
 }
+
+export const login = (email, password) => api("/api/auth/login", null, { method: "POST", body: JSON.stringify({ email, password }) });
+export const firstLoginStart = (email) => api("/api/auth/first-login/start", null, { method: "POST", body: JSON.stringify({ email }) });
+export const firstLoginVerify = (email, code) => api("/api/auth/first-login/verify", null, { method: "POST", body: JSON.stringify({ email, code }) });
+export const firstLoginComplete = (setup_token, password) => api("/api/auth/first-login/complete", null, { method: "POST", body: JSON.stringify({ setup_token, password }) });
+export const forgotPassword = (email) => api("/api/auth/forgot-password", null, { method: "POST", body: JSON.stringify({ email }) });
+export const resetPassword = (email, code, password) => api("/api/auth/reset-password", null, { method: "POST", body: JSON.stringify({ email, code, password }) });
 
 export const getSystems = (token, { companyId, siteId } = {}) => {
   const params = new URLSearchParams();

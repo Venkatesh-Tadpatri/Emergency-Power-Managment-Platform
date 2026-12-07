@@ -54,6 +54,13 @@ def acknowledge_alarm(
     alarm.ack_by = user.display_name or user.email
     alarm.ack_at = utcnow()
     alarm.ack_comment = payload.comment.strip() if payload.comment and payload.comment.strip() else None
+    # A latching rule alarm whose condition has already returned to normal clears on acknowledgement.
+    from app.services.alarm_engine import alarm_engine
+
+    if alarm.status == "active" and alarm_engine.condition_cleared(alarm):
+        alarm.status = "cleared"
+        alarm.cleared_at = utcnow()
+        alarm_engine.forget(alarm)
     db.commit()
     db.refresh(alarm)
     return alarm

@@ -12,7 +12,7 @@ import { useAlarms } from "../../queries/alarms";
 import { useArchiveCompany, useCompanies, useCreateCompany, useUpdateCompany } from "../../queries/companies";
 import { useMe } from "../../queries/me";
 import { useReseller } from "../../queries/resellers";
-import { useAllGenerators, useAllPanels, useSites, useSystems } from "../../queries/systems";
+import { useSites, useSystems } from "../../queries/systems";
 import { getCustomerCardStats, getCustomerLocationSummary, getCustomerWorstStatus } from "../../utils/customerCardStats";
 import { activeAlarmOnly } from "../../utils/alarmClassification";
 
@@ -28,8 +28,6 @@ export function ResellerDashboard() {
   const { data: companies } = companiesQuery;
   const { data: systems } = useSystems();
   const { data: sites } = useSites();
-  const { data: panels } = useAllPanels();
-  const { data: generators } = useAllGenerators();
   const { data: alarms } = useAlarms({ resellerId });
   const createCompany = useCreateCompany();
   const updateCompany = useUpdateCompany();
@@ -199,7 +197,7 @@ export function ResellerDashboard() {
 
       <div className="card-grid reseller-customer-grid">
         {filteredCustomers.map((c) => {
-          const stats = getCustomerCardStats(c.id, { sites, systems, alarms, panels, generators });
+          const stats = getCustomerCardStats(c.id, { sites, systems, alarms });
           return (
             <div className="reseller-card-shell" key={c.id}>
               <InfoCard

@@ -12,15 +12,16 @@ import { useArchiveCompany, useCompanies, useCreateCompany, useUpdateCompany } f
 import { useAlarms } from "../../queries/alarms";
 import { useMe } from "../../queries/me";
 import { useReseller } from "../../queries/resellers";
-import { useAllGenerators, useAllPanels, useSites, useSystems } from "../../queries/systems";
-import { getCustomerCardStats, getCustomerLocationSummary, getCustomerWorstStatus } from "../../utils/customerCardStats";
+import { useSites, useSystems } from "../../queries/systems";
+import { getCustomerCardStats, getCustomerLocationSummary, getCustomerSiteAvailability, getCustomerWorstStatus } from "../../utils/customerCardStats";
 import { activeAlarmOnly } from "../../utils/alarmClassification";
 import { CONTACT_NAME_MAX, EMAIL_MAX, apiErrorMessage, contactNameError, joinPhone, optionalEmailError, optionalPhoneError, sanitizeContactName, splitStoredPhone } from "../../utils/contactValidation";
 import { phoneDigitLimit } from "../../components/users/userFields";
 import { COUNTRY_CODES, DEFAULT_COUNTRY } from "../auth/countryCodes";
 
-export function ResellerCompanies() {
-  const { resellerId } = useParams();
+export function ResellerCompanies({ resellerIdOverride, dashboard = false } = {}) {
+  const { resellerId: routeResellerId } = useParams();
+  const resellerId = resellerIdOverride || routeResellerId;
   const navigate = useNavigate();
   const auth = useAuth();
   const toast = useToast();
@@ -32,8 +33,6 @@ export function ResellerCompanies() {
   const { data: systems } = useSystems();
   const { data: sites } = useSites();
   const { data: alarms } = useAlarms({ resellerId });
-  const { data: panels } = useAllPanels();
-  const { data: generators } = useAllGenerators();
   const createCompany = useCreateCompany();
   const updateCompany = useUpdateCompany();
   const archiveCompany = useArchiveCompany();
@@ -45,7 +44,10 @@ export function ResellerCompanies() {
   const [formSubmitted, setFormSubmitted] = useState(false);
   const [search, setSearch] = useState("");
   const [statusFilter, setStatusFilter] = useState("all");
-  usePageHeader("Active Customers", [{ label: "Active Resellers", onClick: () => navigate("/resellers") }, { label: reseller?.name || "", onClick: () => navigate(`/resellers/${resellerId}`) }]);
+  usePageHeader(
+    dashboard ? "Dashboard" : "Active Customers",
+    dashboard ? [] : [{ label: "Active Resellers", onClick: () => navigate("/resellers") }, { label: reseller?.name || "", onClick: () => navigate(`/resellers/${resellerId}`) }],
+  );
   const canManage = !!me?.permissions.create_company;
   const openNew = () => { setSaveError(""); setFormSubmitted(false); setForm(emptyForm); setEditing("new"); };
   const openEdit = (company, event) => {
@@ -86,11 +88,14 @@ export function ResellerCompanies() {
   const activeSites = (sites || []).filter((site) => site.status !== "archived" && activeCompanyIds.has(site.customer_id));
   const activeSiteIds = new Set(activeSites.map((site) => site.id));
   const activeSystems = (systems || []).filter((system) => activeCompanyIds.has(system.company_id) && activeSiteIds.has(system.site_id));
+  const offlineSystems = activeSystems.filter((system) => system.status === "offline").length;
+  const onlineSystems = activeSystems.length - offlineSystems;
   const totals = [
     ["Total Customers", activeCompanies.length, "blue"],
     ["Total Sites", activeSites.length, "amber"],
     ["Total Systems", activeSystems.length, "cyan"],
-    ["Offline Devices", activeSystems.filter((system) => system.status === "offline").length, "red"],
+    ["Online Systems", onlineSystems, "green"],
+    ["Offline Systems", offlineSystems, "red"],
   ];
   const filteredCompanies = activeCompanies.filter((company) => {
     if (!company.name.toLowerCase().includes(search.trim().toLowerCase())) return false;
@@ -113,8 +118,11 @@ export function ResellerCompanies() {
       {canManage && <button className="header-btn primary" onClick={openNew}>+ New Customer</button>}
     </div>
     <div className="card-grid reseller-customers-grid">{filteredCompanies.map((company) => {
-      const stats = getCustomerCardStats(company.id, { sites, systems, alarms, panels, generators });
-      return <div className="reseller-company-card-shell" key={company.id}><InfoCard title={company.name} status={getCustomerWorstStatus(company.id, { systems, alarms })} subtitle={getCustomerLocationSummary(company, sites || [])} icon={IconBuilding} stats={stats} onClick={() => navigate(`/companies/${company.id}`)} />{canManage && <div className="reseller-card-actions"><button className="header-btn" onClick={(event) => openEdit(company, event)}>Edit</button></div>}</div>;
+      const stats = getCustomerCardStats(company.id, { sites, systems, alarms });
+      const { onlineSites, offlineSites } = getCustomerSiteAvailability(company.id, { sites, systems });
+      const siteLabel = (count) => `${count} ${count === 1 ? "site" : "sites"}`;
+      const statusDetail = <><span className="site-count-label">Sites:</span><span className="site-count-online">{siteLabel(onlineSites)} online</span><span className="site-count-divider">/</span><span className="site-count-offline">{siteLabel(offlineSites)} offline</span></>;
+      return <div className="reseller-company-card-shell" key={company.id}><InfoCard title={company.name} status={getCustomerWorstStatus(company.id, { systems, alarms })} statusDetail={statusDetail} subtitle={getCustomerLocationSummary(company, sites || [])} icon={IconBuilding} stats={stats} onClick={() => navigate(`/companies/${company.id}`)} />{canManage && <div className="reseller-card-actions"><button className="header-btn" onClick={(event) => openEdit(company, event)}>Edit</button></div>}</div>;
     })}{filteredCompanies.length === 0 && <div className="reseller-customers-empty">No active customers match your search.</div>}</div>
     {editing && <Modal title={editing === "new" ? "New Customer" : "Edit Customer"} onClose={() => !isSaving && setEditing(null)}><form onSubmit={submit}><div className="form-row"><label>Customer Name *</label><input required minLength={2} maxLength={120} value={form.name} onChange={(event) => setForm({ ...form, name: event.target.value })} placeholder="e.g. Riverside Medical Center" autoFocus /></div><div className="form-row"><label>Address / City</label><input value={form.address} onChange={(event) => setForm({ ...form, address: event.target.value })} placeholder="e.g. 200 Main St, Springfield" /></div>
       {editing !== "new" && editing?.customer_code && <div className="form-row"><label>CUSTCODE</label><input className="mono" value={editing.customer_code} readOnly aria-readonly="true" /></div>}

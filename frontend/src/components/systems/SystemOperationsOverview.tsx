@@ -3,11 +3,13 @@ import { createPortal } from "react-dom";
 import { useNavigate } from "react-router-dom";
 
 import { IconAlert, IconATS, IconBell, IconBolt, IconCheckCircle, IconGenerator } from "../common/Icons";
+import { currentNavState } from "../layout/navContext";
 import { Modal } from "../common/Modal";
+import { StatusBanner, type BannerTone } from "../common/StatusBanner";
 import { useToast } from "../common/Toast";
 import { TestWizard } from "./TestWizard";
 import type { ATS, Generator } from "../../types/entities";
-import { telemetryFor, useTelemetrySnapshot, type AtsTelemetry, type GeneratorTelemetry } from "../../hooks/useTelemetry";
+import { telemetryFor, useTelemetrySnapshot, type AtsTelemetry, type FuelTankTelemetry, type GeneratorTelemetry } from "../../hooks/useTelemetry";
 import { useAlarms } from "../../queries/alarms";
 import { useReports } from "../../queries/reports";
 import { useMe } from "../../queries/me";
@@ -22,11 +24,41 @@ import coolingTowerIcon from "../../assets/equipment/cooling-tower.png";
 import elevatorIcon from "../../assets/equipment/elevator.png";
 import fanIcon from "../../assets/equipment/fan.png";
 import pumpIcon from "../../assets/equipment/pump.png";
-import generalIcon from "../../assets/equipment/general-gear.svg";
+import generalIcon from "../../assets/equipment/general-equipment.png";
 import airCompressorIcon from "../../assets/equipment/air-compressor.png";
 
 type EquipmentSelection = { type: "ats"; id: string } | { type: "generator"; id: string };
 const atsNumber = (value: string | undefined) => value?.match(/ats[-\s]*(\d+)/i)?.[1]?.replace(/^0+/, "");
+const normalizeEquipmentIdentity = (value: string | null | undefined) => value?.trim().toLowerCase().replace(/[^a-z0-9]+/g, "") || "";
+
+/**
+ * A fuel-tank relationship may have been saved against either the operational
+ * generator record or its commissioned monitored-asset record. Resolve both
+ * before deciding that the generator has no tank.
+ */
+function fuelTanksForGenerator(generator: Generator | undefined, generatorAssets: MonitoredAsset[], fuelTanks: MonitoredAsset[]) {
+  if (!generator) return [];
+  const generatorName = normalizeEquipmentIdentity(generator.name);
+  const identities = new Set([generator.id]);
+  generatorAssets
+    .filter((asset) => asset.id === generator.id || normalizeEquipmentIdentity(asset.asset_tag) === generatorName)
+    .forEach((asset) => identities.add(asset.id));
+  const directMatches = fuelTanks.filter((tank) => tank.served_generator_ids?.some((id) => identities.has(id)));
+  // Older imports occasionally persisted only a generator label. Use it only
+  // when there is no stable-ID relationship, so a shared/common asset tag does
+  // not create an accidental second link.
+  return directMatches.length
+    ? directMatches
+    : fuelTanks.filter((tank) => tank.served_generator_ids?.some((id) => normalizeEquipmentIdentity(id) === generatorName));
+}
+
+function fuelTankTelemetryFor(tank: MonitoredAsset | undefined, fuelTankTelemetry: Array<{ equipment_id: string; equipment_name?: string; mqtt_topic?: string; level_percent?: number; volume_gallons?: number; timestamp?: string; communication_healthy?: boolean }>) {
+  if (!tank) return undefined;
+  const tankName = normalizeEquipmentIdentity(tank.asset_tag);
+  return fuelTankTelemetry.find((item) => item.equipment_id === tank.id)
+    || fuelTankTelemetry.find((item) => normalizeEquipmentIdentity(item.equipment_name) === tankName)
+    || (tank.mqtt_topic ? fuelTankTelemetry.find((item) => item.mqtt_topic === tank.mqtt_topic) : undefined);
+}
 
 /** Match only telemetry returned for the current system; never borrow demo or another system's data. */
 export function resolveGeneratorTelemetry(generatorTelemetry: GeneratorTelemetry[] | undefined, id: string, name: string) {
@@ -46,6 +78,12 @@ export function resolveAtsTelemetry(atsTelemetry: AtsTelemetry[] | undefined, id
 const unavailableReading = "—";
 const reading = (value: number | null | undefined, digits = 0, unit = "") =>
   value == null || !Number.isFinite(value) ? unavailableReading : `${value.toFixed(digits)}${unit}`;
+// ATS controllers publish zero for timing registers before any transfer has
+// been recorded. That default is not a measured zero and must not look like one.
+const recordedAtsTelemetryTime = (value: number | null | undefined) =>
+  value != null && Number.isFinite(value) && value > 0 ? value : undefined;
+const atsTimeReading = (value: number | null | undefined) =>
+  value != null && Number.isFinite(value) && value > 0 ? value : unavailableReading;
 
 type DetailTab = "details" | "summary" | "notes" | "documents";
 type StoredNote = { text: string; authorId: string; authorName: string; authorEmail: string; authorRole: string; createdAt: string };
@@ -183,7 +221,53 @@ const cleanPanelText = (value: unknown) => String(value ?? "")
   .replace(/\s*—+\s*/g, " — ")
   .trim();
 
-function downloadPanelSchedulePdf(piece: WizardPiece, fedFrom: string, emergency = false, customerLogo?: string | null, customerName?: string) {
+async function logoDataUrl(source?: string | null) {
+  if (!source) return "";
+  if (source.startsWith("data:")) return source;
+  try {
+    const response = await fetch(source);
+    if (!response.ok) throw new Error(`Unable to load logo (${response.status})`);
+    const blob = await response.blob();
+    return await new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result || ""));
+      reader.onerror = () => reject(reader.error);
+      reader.readAsDataURL(blob);
+    });
+  } catch {
+    return "";
+  }
+}
+
+async function transparentLogoDataUrl(source?: string | null) {
+  const dataUrl = await logoDataUrl(source);
+  if (!dataUrl) return "";
+  try {
+    const image = new Image();
+    await new Promise<void>((resolve, reject) => {
+      image.onload = () => resolve();
+      image.onerror = () => reject(new Error("Unable to decode logo"));
+      image.src = dataUrl;
+    });
+    const canvas = document.createElement("canvas");
+    canvas.width = image.naturalWidth;
+    canvas.height = image.naturalHeight;
+    const context = canvas.getContext("2d");
+    if (!context) return dataUrl;
+    context.drawImage(image, 0, 0);
+    const pixels = context.getImageData(0, 0, canvas.width, canvas.height);
+    for (let index = 0; index < pixels.data.length; index += 4) {
+      const [red, green, blue] = [pixels.data[index], pixels.data[index + 1], pixels.data[index + 2]];
+      if (red > 245 && green > 245 && blue > 245) pixels.data[index + 3] = 0;
+    }
+    context.putImageData(pixels, 0, 0);
+    return canvas.toDataURL("image/png");
+  } catch {
+    return dataUrl;
+  }
+}
+
+async function downloadPanelSchedulePdf(piece: WizardPiece, fedFrom: string, emergency = false, customerLogo?: string | null, customerName?: string) {
   const circuits = (piece.meta?.circuits as WizardCircuit[] | undefined) || [];
   const voltage = String(piece.meta?.voltage || "-");
   const amps = String(piece.meta?.mainAmps || "-").replace(/\s*A?\s*Main$/i, "");
@@ -191,9 +275,14 @@ function downloadPanelSchedulePdf(piece: WizardPiece, fedFrom: string, emergency
   const rows = Array.from({ length: Math.ceil(circuits.length / 2) }, (_, index) => [circuits[index * 2], circuits[index * 2 + 1]]);
   const escapeHtml = (value: unknown) => cleanPanelText(value).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
   const htmlRows = rows.map(([left, right]) => `<tr><td>${escapeHtml(left?.ckt || "")}</td><td class="${left?.load?.toLowerCase() === "spare" ? "spare" : ""}">${escapeHtml(left?.load || "")}</td><td>${escapeHtml(right?.ckt || "")}</td><td class="${right?.load?.toLowerCase() === "spare" ? "spare" : ""}">${escapeHtml(right?.load || "")}</td></tr>`).join("");
+  const [cpcLogo, embeddedCustomerLogo] = await Promise.all([
+    logoDataUrl("/images/cpc-logo.png"),
+    transparentLogoDataUrl(customerLogo),
+  ]);
   const htmlDocument = `<!doctype html><html><head><meta charset="utf-8"><title>${escapeHtml(piece.name)} — Panel Schedule</title><style>
-    *{box-sizing:border-box}body{margin:0;padding:28px;background:#eaf1f7;color:#0b1d31;font-family:Arial,sans-serif}.actions{max-width:1120px;margin:0 auto 14px}.actions button{padding:11px 16px;border:0;border-radius:7px;background:#0b1d31;color:#fff;font-weight:800;cursor:pointer}.sheet{max-width:1120px;margin:auto;overflow:hidden;border-radius:12px;background:#fff;box-shadow:0 12px 35px rgba(14,42,70,.16)}.brand{display:flex;align-items:center;gap:14px;padding:20px 24px;background:linear-gradient(120deg,#071a2d,#0d3557);color:#fff}.brand-logos{display:flex;align-items:center;gap:10px}.brand-logo-card{display:grid;place-items:center;width:104px;height:52px;padding:4px;overflow:hidden;border-radius:7px;background:#fff}.brand-logo-card img{display:block;width:100%;height:100%;object-fit:contain}.brand-logo-card.customer img{transform:scale(2.25);transform-origin:center}.brand-main{display:flex;flex:1;flex-direction:column;gap:3px}.brand-main strong{font-size:18px}.brand-main span{color:#9fc2df;font-size:10px;letter-spacing:.08em;text-transform:uppercase}.brand small{color:#b8d0e5;line-height:1.5;text-align:right;text-transform:uppercase}.title{display:flex;align-items:center;justify-content:space-between;padding:22px 24px 17px;border-bottom:1px solid #d7e3ef;background:linear-gradient(90deg,#f3f9ff,#fff)}.title span{color:#1680ca;font-size:10px;font-weight:800;letter-spacing:.08em;text-transform:uppercase}h1{margin:5px 0 0;font-size:27px}.status{padding:8px 15px;border-radius:999px;background:${emergency ? "#e7373f" : "#16a760"};color:#fff;font-size:10px;letter-spacing:.06em;text-transform:uppercase}.meta{display:grid;grid-template-columns:repeat(3,1fr);gap:11px;padding:15px 24px;background:#eef6fd}.meta div{display:flex;flex-direction:column;gap:5px;padding:11px 13px;border:1px solid #d3e3f1;border-radius:8px;background:#fff;color:#607b93;font-size:9px;font-weight:800;letter-spacing:.04em;text-transform:uppercase}.meta b{color:#0b1d31;font-size:14px;text-transform:none}table{width:100%;border-collapse:collapse;font-size:13px}th{padding:11px;border:1px solid #237bb5;background:#1680ca;color:#fff;font-size:10px;letter-spacing:.04em;text-align:left;text-transform:uppercase}td{padding:9px 11px;border:1px solid #d5e0ea}tbody tr:nth-child(even){background:#f4f8fc}th:nth-child(1),th:nth-child(3),td:nth-child(1),td:nth-child(3){width:54px;text-align:center}.spare{color:#77889a;font-style:italic}footer{display:flex;justify-content:space-between;padding:13px 24px;background:#0b1d31;color:#9eb8d5;font-size:10px}footer b{color:#fff}@media print{body{padding:0;background:#fff}.actions{display:none}.sheet{max-width:none;border-radius:0;box-shadow:none}@page{size:landscape;margin:10mm}}@media(max-width:700px){.meta{grid-template-columns:1fr}.brand>small{display:none}.brand-logo-card{width:78px}h1{font-size:20px}}
-  </style></head><body><div class="actions"><button onclick="window.print()">Print / Save as PDF</button></div><main class="sheet"><header class="brand"><div class="brand-logos"><div class="brand-logo-card"><img src="/images/cpc-logo.png" alt="CPC"></div>${customerLogo ? `<div class="brand-logo-card customer"><img src="${escapeHtml(customerLogo)}" alt="${escapeHtml(customerName || "Customer")} logo"></div>` : ""}</div><div class="brand-main"><strong>Critical Power Command</strong><span>${escapeHtml(customerName || "Emergency Power Management Platform")}</span></div><small>Equipment Document<br>Generated ${escapeHtml(new Date().toLocaleDateString())}</small></header><section class="title"><div><span>Electrical Distribution</span><h1>${escapeHtml(piece.name)} — Panel Schedule</h1></div><b class="status">${emergency ? "Emergency" : "Normal"}</b></section><section class="meta"><div>Panel Name<b>${escapeHtml(piece.name)}</b></div><div>Rated Voltage<b>${escapeHtml(voltage)}</b></div><div>Rated Amperage<b>${escapeHtml(amps)}A</b></div></section><table><thead><tr><th>CKT</th><th>Load Description</th><th>CKT</th><th>Load Description</th></tr></thead><tbody>${htmlRows}</tbody></table><footer><span>Auto-generated from the current CPC One-Line equipment record.</span><b>Critical Power Command · Controlled Document</b></footer></main></body></html>`;
+    *{box-sizing:border-box}body{margin:0;padding:28px;background:#eaf1f7;color:#0b1d31;font-family:Arial,sans-serif}.actions{max-width:1120px;margin:0 auto 14px}.actions button{padding:11px 16px;border:0;border-radius:7px;background:#0b1d31;color:#fff;font-weight:800;cursor:pointer}.sheet{max-width:1120px;margin:auto;overflow:hidden;border-radius:12px;background:#fff;box-shadow:0 12px 35px rgba(14,42,70,.16)}.brand{display:flex;align-items:center;gap:14px;padding:20px 24px;background:linear-gradient(120deg,#071a2d,#0d3557);color:#fff}.brand-logos{display:flex;align-items:center;gap:10px}.brand-logo-card{display:grid;place-items:center;width:104px;height:52px;padding:4px;overflow:hidden;border-radius:7px;background:#fff}.brand-logo-card img{display:block;width:100%;height:100%;object-fit:contain}.brand small{margin-left:auto;color:#b8d0e5;line-height:1.5;text-align:right;text-transform:uppercase}.title{padding:22px 24px 17px;border-bottom:1px solid #d7e3ef;background:linear-gradient(90deg,#f3f9ff,#fff)}.title span{color:#1680ca;font-size:10px;font-weight:800;letter-spacing:.08em;text-transform:uppercase}h1{margin:5px 0 0;font-size:27px}.meta{display:grid;grid-template-columns:repeat(3,1fr);gap:11px;padding:15px 24px;background:#eef6fd}.meta div{display:flex;flex-direction:column;gap:5px;padding:11px 13px;border:1px solid #d3e3f1;border-radius:8px;background:#fff;color:#607b93;font-size:9px;font-weight:800;letter-spacing:.04em;text-transform:uppercase}.meta b{color:#0b1d31;font-size:14px;text-transform:none}table{width:100%;border-collapse:collapse;font-size:13px}th{padding:11px;border:1px solid #237bb5;background:#1680ca;color:#fff;font-size:10px;letter-spacing:.04em;text-align:left;text-transform:uppercase}td{padding:9px 11px;border:1px solid #d5e0ea}tbody tr:nth-child(even){background:#f4f8fc}th:nth-child(1),th:nth-child(3),td:nth-child(1),td:nth-child(3){width:54px;text-align:center}.spare{color:#77889a;font-style:italic}footer{display:flex;justify-content:space-between;padding:13px 24px;background:#0b1d31;color:#9eb8d5;font-size:10px}footer b{color:#fff}@media print{body{padding:0;background:#fff}.actions{display:none}.sheet{max-width:none;border-radius:0;box-shadow:none}@page{size:landscape;margin:10mm}}@media(max-width:700px){.meta{grid-template-columns:1fr}.brand>small{display:none}.brand-logo-card{width:78px}h1{font-size:20px}}
+    .brand-logos{gap:14px;overflow:hidden}.brand-logo-card{width:118px;height:54px;padding:0;overflow:hidden;border-radius:0;background:transparent}.brand-logo-card.customer img{transform:scale(1.08)!important;transform-origin:center}
+  </style></head><body><div class="actions"><button onclick="window.print()">Print / Save as PDF</button></div><main class="sheet"><header class="brand"><div class="brand-logos"><div class="brand-logo-card"><img src="${escapeHtml(cpcLogo)}" alt="CPC"></div>${embeddedCustomerLogo ? `<div class="brand-logo-card customer"><img src="${escapeHtml(embeddedCustomerLogo)}" alt="${escapeHtml(customerName || "Customer")} logo"></div>` : ""}</div><small>Equipment Document<br>Generated ${escapeHtml(new Date().toLocaleDateString())}</small></header><section class="title"><div><span>Electrical Distribution</span><h1>${escapeHtml(piece.name)} — Panel Schedule</h1></div></section><section class="meta"><div>Panel Name<b>${escapeHtml(piece.name)}</b></div><div>Rated Voltage<b>${escapeHtml(voltage)}</b></div><div>Rated Amperage<b>${escapeHtml(amps)}A</b></div></section><table><thead><tr><th>CKT</th><th>Load Description</th><th>CKT</th><th>Load Description</th></tr></thead><tbody>${htmlRows}</tbody></table><footer><span>Auto-generated from the current CPC One-Line equipment record.</span><b>Critical Power Command · Controlled Document</b></footer></main></body></html>`;
   const htmlUrl = URL.createObjectURL(new Blob([htmlDocument], { type: "text/html;charset=utf-8" }));
   const htmlLink = document.createElement("a"); htmlLink.href = htmlUrl; htmlLink.download = `${piece.name}-panel-schedule.html`; htmlLink.click();
   setTimeout(() => URL.revokeObjectURL(htmlUrl), 1000);
@@ -235,9 +324,22 @@ const generatorHasAlarm = (data?: Partial<GeneratorTelemetry>) => Boolean(
   data?.status === "FAULT"
 );
 
+// A live kW/current reading proves the generator is carrying load, even if a
+// controller's discrete running bit is delayed or incorrectly held at zero.
+const generatorIsRunning = (data?: Partial<GeneratorTelemetry>) => Boolean(
+  data?.running || data?.status === "RUNNING" ||
+  (typeof data?.active_power_kw === "number" && data.active_power_kw > 1) ||
+  [data?.current_a, data?.current_b, data?.current_c].some((current) => typeof current === "number" && current > 5)
+);
+
+/** Configuration and topology are not proof of a live electrical state. */
+const hasLiveTelemetry = (data?: { communication_healthy?: boolean; status?: string }) => Boolean(
+  data && data.communication_healthy !== false && data.status !== "OFFLINE",
+);
+
 const generatorStatusClass = (data?: Partial<GeneratorTelemetry>) => {
   if (!data || data.communication_healthy === false || data.status === "OFFLINE") return "device-communication-state";
-  if (data?.running || data?.status === "RUNNING") return "generator-running-state";
+  if (generatorIsRunning(data)) return "generator-running-state";
   if (generatorHasAlarm(data) || data?.auto_mode === false) return "generator-warning-state";
   return "ready";
 };
@@ -246,6 +348,7 @@ const hasDeviceDataPath = (device: ATS | Generator) => Boolean(device.mqtt_topic
 const deviceDisplayStatus = (device: ATS | Generator, data?: Partial<AtsTelemetry> | Partial<GeneratorTelemetry>) => {
   if (!hasDeviceDataPath(device)) return "NO DATA";
   if (!data || data.communication_healthy === false || data.status === "OFFLINE") return "OFFLINE";
+  if ("rated_kw" in device && generatorIsRunning(data as Partial<GeneratorTelemetry>)) return "RUNNING";
   return data.status || "OFFLINE";
 };
 
@@ -266,21 +369,24 @@ function eventTone(alarm: ActivityItem) {
   return "info";
 }
 
-function EventsPanel({ alarms, events }: { alarms: Alarm[]; events: ActivityItem[] }) {
+// Alarm-disable event text historically included an ISO UTC timestamp. Convert that embedded value
+// with the same browser/system timezone used by the event's own timestamp instead of showing raw UTC.
+const localizeEventMessage = (message: string) => message.replace(
+  /\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})/g,
+  (value) => new Date(value).toLocaleString(),
+);
+
+/** Active events. Active alarms are listed in the status banner above (click it to expand). */
+function EventsPanel({ events }: { events: ActivityItem[] }) {
   const navigate = useNavigate();
-  const [mode, setMode] = useState<"events" | "alarms">("events");
-  const items = mode === "events" ? events : alarms;
+  const items = events;
   const sorted = [...items].sort((a, b) => new Date(b.occurred_at || 0).getTime() - new Date(a.occurred_at || 0).getTime());
   const visible = sorted.slice(0, 25);
   const remaining = sorted.length - visible.length;
-  const emptyText = mode === "events" ? "No active events for this system." : "No active alarms for this system.";
+  const emptyText = "No active events for this system.";
   return <div className="operations-events-panel">
     <div className="operations-events-head">
-      <div className="operations-events-title">{mode === "events" ? "Active Events" : "Active Alarms"}</div>
-      <div className="operations-events-toggle" role="tablist" aria-label="Activity type">
-        <button type="button" className={mode === "events" ? "active" : ""} onClick={() => setMode("events")}>Events</button>
-        <button type="button" className={mode === "alarms" ? "active" : ""} onClick={() => setMode("alarms")}>Alarms</button>
-      </div>
+      <div className="operations-events-title">Active Events</div>
     </div>
     <ul className="operations-events-list">
       {visible.map((item) => {
@@ -289,7 +395,7 @@ function EventsPanel({ alarms, events }: { alarms: Alarm[]; events: ActivityItem
         return <li className={`event-${tone}`} key={item.id}>
           <time>{item.occurred_at ? new Date(item.occurred_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" }) : "--:--:--"}</time>
           <Icon size={12} strokeWidth={2.5} />
-          <span>{item.message}</span>
+          <span>{localizeEventMessage(item.message)}</span>
         </li>;
       })}
       {!visible.length && <li className="operations-events-empty">{emptyText}</li>}
@@ -298,7 +404,9 @@ function EventsPanel({ alarms, events }: { alarms: Alarm[]; events: ActivityItem
   </div>;
 }
 
-function EquipmentFaceplate({ systemName, ats, generator, nameplate, atsTelemetry, generatorTelemetry, onClose, extraSection, alwaysShowSourceAvailability, fedFromLabel, connectedLoads = [], alarms = [], reports = [], fuelTanks = [], fuelTankTelemetry = [], onTankClick }: { systemName: string; ats?: ATS; generator?: Generator; nameplate?: MonitoredAsset; atsTelemetry?: Partial<AtsTelemetry>; generatorTelemetry?: Partial<GeneratorTelemetry>; onClose: () => void; extraSection?: React.ReactNode; alwaysShowSourceAvailability?: boolean; fedFromLabel?: string; connectedLoads?: string[]; alarms?: AlarmRecord[]; reports?: ReportListItem[]; fuelTanks?: MonitoredAsset[]; fuelTankTelemetry?: Array<{ equipment_id: string; level_percent?: number; volume_gallons?: number; timestamp?: string; communication_healthy?: boolean }>; onTankClick?: (tank: MonitoredAsset) => void }) {
+export function EquipmentFaceplate({ systemId, systemName, ats, generator, nameplate, atsTelemetry, generatorTelemetry, onClose, extraSection, fedFromLabel, connectedLoads = [], alarms = [], reports = [], fuelTanks = [], fuelTankTelemetry = [], onTankClick }: { systemId?: string; systemName: string; ats?: ATS; generator?: Generator; nameplate?: MonitoredAsset; atsTelemetry?: Partial<AtsTelemetry>; generatorTelemetry?: Partial<GeneratorTelemetry>; onClose: () => void; extraSection?: React.ReactNode; fedFromLabel?: string; connectedLoads?: string[]; alarms?: AlarmRecord[]; reports?: ReportListItem[]; fuelTanks?: MonitoredAsset[]; fuelTankTelemetry?: Array<{ equipment_id: string; equipment_name?: string; mqtt_topic?: string; level_percent?: number; volume_gallons?: number; timestamp?: string; communication_healthy?: boolean }>; onTankClick?: (tank: MonitoredAsset) => void }) {
+  const enclosingSystemId = useContext(EquipmentSystemContext);
+  const activeSystemId = systemId || enclosingSystemId;
   const navigate = useNavigate();
   const [activeTab, setActiveTab] = useState<DetailTab>("details");
   const isAts = Boolean(ats);
@@ -309,15 +417,19 @@ function EquipmentFaceplate({ systemName, ats, generator, nameplate, atsTelemetr
   const branch = ats?.branch;
   const branchText = branch === "life-safety" ? "Life Safety" : branch === "critical" ? "Critical" : "Equipment";
   const branchTone = branch === "life-safety" ? "life-safety" : branch === "critical" ? "critical" : "equipment";
-  const onNormal = atsTelemetry?.connected_source !== "GENERATOR";
-  const emergencyConnected = isAts && atsTelemetry?.connected_source === "GENERATOR";
-  const normalAvailable = Boolean(atsTelemetry?.utility_available);
-  const emergencyAvailable = Boolean(atsTelemetry?.generator_available);
+  // Source state is valid only when the controller supplied a healthy live sample.
+  // Do not turn missing booleans into an assumed Normal connection or availability.
+  const hasLiveAtsSourceState = Boolean(atsTelemetry && atsTelemetry.communication_healthy !== false && atsTelemetry.status !== "OFFLINE");
+  const connectedSource = hasLiveAtsSourceState ? atsTelemetry?.connected_source : undefined;
+  const onNormal = connectedSource === "UTILITY";
+  const emergencyConnected = connectedSource === "GENERATOR";
+  const normalAvailable = hasLiveAtsSourceState && atsTelemetry?.utility_available === true;
+  const emergencyAvailable = hasLiveAtsSourceState && atsTelemetry?.generator_available === true;
 
   const configured = isAts ? Boolean(ats && hasDeviceDataPath(ats)) : Boolean(generator && hasDeviceDataPath(generator));
   const bannerText = !configured ? "NO DATA" : !telemetry || telemetry.communication_healthy === false || telemetry.status === "OFFLINE" ? "OFFLINE" : isAts
     ? (atsTelemetry?.status === "EMERGENCY" ? "EMERGENCY" : atsTelemetry?.status === "FAULT" ? "FAULT" : atsTelemetry?.status === "TRANSFERING" ? "TRANSFERRING" : "READY")
-    : (generatorTelemetry?.status === "RUNNING" ? "RUNNING" : generatorTelemetry?.status === "FAULT" ? "FAULT" : generatorTelemetry?.status === "TEST" ? "TEST MODE" : "READY");
+    : (generatorIsRunning(generatorTelemetry) ? "RUNNING" : generatorTelemetry?.status === "FAULT" ? "FAULT" : generatorTelemetry?.status === "TEST" ? "TEST MODE" : "READY");
   const bannerTone = bannerText === "EMERGENCY" || bannerText === "FAULT" || bannerText === "RUNNING" ? "emergency" : bannerText === "TRANSFERRING" || bannerText === "TEST MODE" ? "warning" : bannerText === "OFFLINE" || bannerText === "NO DATA" ? "offline" : "ready";
 
   const kva = generatorTelemetry?.apparent_power_kva;
@@ -346,12 +458,18 @@ function EquipmentFaceplate({ systemName, ats, generator, nameplate, atsTelemetr
   const lastTestReport = atsReports.find((report) => report.type === "test" || report.event_type?.toLowerCase().includes("test"));
   const lastTransferAt = lastTransferDetail?.switched_to_emergency || lastTransferDetail?.switched_to_normal || (lastTransferReport ? `${lastTransferReport.report_date}${lastTransferReport.time_label ? `T${lastTransferReport.time_label}` : ""}` : undefined);
   const transferType = lastTransferReport ? (lastTransferReport.type === "test" || lastTransferReport.event_type?.toLowerCase().includes("test") ? "Test" : "Emergency") : undefined;
-  const timeToBus = lastTransferDetail?.time_to_bus_sec ?? atsTelemetry?.time_on_emergency_seconds;
-  const timeToRexfer = lastTransferDetail?.time_to_available_sec ?? atsTelemetry?.transfer_time_seconds;
+  // A saved report proves a transfer record exists, so its explicit zero is a
+  // legitimate result. Without a report, ignore the controller's default zero.
+  const timeToBus = lastTransferDetail
+    ? lastTransferDetail.time_to_bus_sec
+    : recordedAtsTelemetryTime(atsTelemetry?.time_on_emergency_seconds);
+  const timeToRexfer = lastTransferDetail
+    ? lastTransferDetail.time_to_available_sec
+    : recordedAtsTelemetryTime(atsTelemetry?.transfer_time_seconds);
   const nfpaLimitedBranch = branch === "life-safety" || branch === "critical";
-  const formatReportDate = (date?: string | null) => date ? new Date(date.includes("T") ? date : `${date}T00:00:00`).toLocaleString([], date.includes("T") ? { dateStyle: "medium", timeStyle: "short" } : { dateStyle: "medium" }) : "No record";
+  const formatReportDate = (date?: string | null) => date ? new Date(date.includes("T") ? date : `${date}T00:00:00`).toLocaleString([], date.includes("T") ? { dateStyle: "medium", timeStyle: "short" } : { dateStyle: "medium" }) : unavailableReading;
 
-  return <Modal title="" onClose={onClose} className="equipment-detail-modal">
+  return <EquipmentSystemContext.Provider value={systemId || enclosingSystemId}><Modal title="" onClose={onClose} className="equipment-detail-modal">
     <button type="button" className="equipment-popup-close" aria-label="Close equipment details" onClick={onClose}>x</button>
     <div className="faceplate-v2" role="dialog" aria-label={`${name} details`}>
       <header className="faceplate-v2-header">
@@ -386,7 +504,13 @@ function EquipmentFaceplate({ systemName, ats, generator, nameplate, atsTelemetr
       {activeTab === "summary" && generator && <div className="generator-asset-summary">
         <div><span>Active alarms</span><b className={generatorAlarms.length ? "has-alarms" : "normal"}>{generatorAlarms.length}</b><small>{generatorAlarms.length ? generatorAlarms.map((alarm) => alarm.message).join(" · ") : "No active alarms"}</small></div>
         <div><span>Last test / run</span><b>{lastRun ? new Date(`${lastRun.report_date}T00:00:00`).toLocaleDateString() : "No record"}</b><small>{lastRun ? `${lastRun.type === "test" ? "Test" : "Generator run"}${lastRun.duration_label ? ` · ${lastRun.duration_label}` : ""}` : "No completed test or run report"}</small></div>
-        <a href={`/analytics?view=generators&device=generator:${encodeURIComponent(generator.id)}`} onClick={(event) => { event.preventDefault(); navigate(`/analytics?view=generators&device=generator:${encodeURIComponent(generator.id)}`); }}><b>Trend generator data</b><small>Open this generator in CPC Analytics</small></a>
+        <a
+          href={`/trending?${activeSystemId ? `systemId=${encodeURIComponent(activeSystemId)}&` : ""}`}
+          onClick={(event) => {
+            event.preventDefault();
+            navigate(`/trending?${activeSystemId ? `systemId=${encodeURIComponent(activeSystemId)}` : ""}`, { state: currentNavState() });
+          }}
+        ><b>Trend generator data</b><small>Trending</small></a>
       </div>}
 
       {activeTab === "details" && <>{isAts ? (
@@ -394,7 +518,7 @@ function EquipmentFaceplate({ systemName, ats, generator, nameplate, atsTelemetr
           <div className="faceplate-v2-section-title">Source Status</div>
           <div className="faceplate-v2-source-grid">
             <div className="faceplate-v2-source-col">
-              {alwaysShowSourceAvailability ? (
+              {false ? (
                 <>
                   {/* Both boxes always read "Available" here — the switchgear always has both a utility
                       feed and a generator feed present; only "Connected To" says which one is in use. */}
@@ -409,13 +533,13 @@ function EquipmentFaceplate({ systemName, ats, generator, nameplate, atsTelemetr
                 </>
               ) : (
                 <>
-                  <div className={`faceplate-v2-source-box ${normalAvailable ? "on available" : "off unavailable"}`}>
+                  <div className={`faceplate-v2-source-box ${hasLiveAtsSourceState ? normalAvailable ? "on available" : "off unavailable" : "unknown"}`}>
                     <span>Normal Source</span>
-                    <b>{normalAvailable ? "Available" : "Unavailable"}</b>
+                    <b>{hasLiveAtsSourceState ? normalAvailable ? "Available" : "Unavailable" : "No data"}</b>
                   </div>
-                  <div className={`faceplate-v2-source-box ${emergencyAvailable ? "on available" : "off unavailable"}`}>
+                  <div className={`faceplate-v2-source-box ${hasLiveAtsSourceState ? emergencyAvailable ? "on available" : "off unavailable" : "unknown"}`}>
                     <span>Emergency Source</span>
-                    <b>{emergencyAvailable ? "Available" : "Unavailable"}</b>
+                    <b>{hasLiveAtsSourceState ? emergencyAvailable ? "Available" : "Unavailable" : "No data"}</b>
                   </div>
                 </>
               )}
@@ -423,7 +547,7 @@ function EquipmentFaceplate({ systemName, ats, generator, nameplate, atsTelemetr
             <div className="faceplate-v2-source-col">
               <div className="faceplate-v2-info-box">
                 <span>Connected to</span>
-                <b className={onNormal ? "normal" : "emergency"}>{onNormal ? "Normal" : "Emergency"}</b>
+                <b className={onNormal ? "normal" : emergencyConnected ? "emergency" : "unknown"}>{onNormal ? "Normal" : emergencyConnected ? "Emergency" : "No data"}</b>
               </div>
               <div className="faceplate-v2-info-box">
                 <span>{fedFromLabel ? "Fed From" : emergencyConnected ? "Time on Emergency" : "Last Transfer"}</span>
@@ -434,9 +558,9 @@ function EquipmentFaceplate({ systemName, ats, generator, nameplate, atsTelemetr
           <div className="faceplate-v2-section-title">Transfer Data</div>
           <div className="ats-transfer-summary">
             <div><span>Last transfer</span><b>{formatReportDate(lastTransferAt)}</b></div>
-            <div><span>Transfer type</span><b>{transferType || "No record"}</b></div>
-            <div className={nfpaLimitedBranch && timeToBus != null && timeToBus > 10 ? "nfpa-exceeded" : ""}><span>Time to Bus</span><b>{timeToBus != null ? `${timeToBus} sec` : "No record"}</b>{nfpaLimitedBranch && timeToBus != null && timeToBus > 10 && <small>Exceeds 10-sec NFPA 110 limit</small>}</div>
-            <div className={nfpaLimitedBranch && timeToRexfer != null && timeToRexfer > 10 ? "nfpa-exceeded" : ""}><span>Time to Re-xfer</span><b>{timeToRexfer != null ? `${timeToRexfer} sec` : "No record"}</b>{nfpaLimitedBranch && timeToRexfer != null && timeToRexfer > 10 && <small>Exceeds 10-sec NFPA 110 limit</small>}</div>
+            <div><span>Transfer type</span><b>{transferType || unavailableReading}</b></div>
+            <div className={nfpaLimitedBranch && timeToBus != null && timeToBus > 10 ? "nfpa-exceeded" : ""}><span>Time to Buss</span><b>{timeToBus != null ? `${timeToBus} sec` : unavailableReading}</b>{nfpaLimitedBranch && timeToBus != null && timeToBus > 10 && <small>Exceeds 10-sec NFPA 110 limit</small>}</div>
+            <div className={nfpaLimitedBranch && timeToRexfer != null && timeToRexfer > 10 ? "nfpa-exceeded" : ""}><span>Time to Re-xfer</span><b>{timeToRexfer != null ? `${timeToRexfer} sec` : unavailableReading}</b>{nfpaLimitedBranch && timeToRexfer != null && timeToRexfer > 10 && <small>Exceeds 10-sec NFPA 110 limit</small>}</div>
             <div><span>Last test</span><b>{formatReportDate(lastTestReport?.report_date)}</b></div>
           </div>
         </>
@@ -449,9 +573,8 @@ function EquipmentFaceplate({ systemName, ats, generator, nameplate, atsTelemetr
             <div className="faceplate-v2-engine-box"><span>H₂O Temp</span><b>{reading(generatorTelemetry?.coolant_temperature_c, 0, " °C")}</b></div>
             <div className="faceplate-v2-engine-box"><span>Battery</span><b>{reading(generatorTelemetry?.battery_voltage, 1, " V")}</b></div>
           </div>
-          <div className="faceplate-metric-progress fuel"><div className="faceplate-metric-progress-label"><span>Fuel Level</span><b>{reading(generatorTelemetry?.fuel_level_percent, 0, "%")}</b></div><div className="faceplate-metric-progress-track"><i style={{ width: `${Math.max(0, Math.min(100, generatorTelemetry?.fuel_level_percent ?? 0))}%` }} /></div></div>
-          {fuelTanks.length > 0 && <div className="generator-tank-links"><div className="faceplate-v2-section-title">Fuel Tanks</div>{fuelTanks.map((tank) => { const live = fuelTankTelemetry.find((item) => item.equipment_id === tank.id); return <button type="button" key={tank.id} onClick={() => onTankClick?.(tank)}><span><b>{tank.asset_tag}</b><small>{tank.tank_type || "Fuel tank"} · {tank.location || "Location not set"}</small></span><strong>{reading(live?.level_percent, 0, "%")}</strong></button>; })}</div>}
-          {!fuelTanks.length && <div className="generator-tank-empty"><b>No fuel tank linked</b><span>Add a Fuel Tank in Device Administration, select this generator under “Generators this tank serves,” and configure its F1/FUEL topic.</span></div>}
+          {fuelTanks.length > 0 && <div className="generator-tank-links"><div className="faceplate-v2-section-title">Fuel Tanks</div>{fuelTanks.map((tank) => { const live = fuelTankTelemetryFor(tank, fuelTankTelemetry); const level = live?.level_percent; const mappedIds = tank.served_generator_ids?.join(", ") || "Not recorded"; return <div className="generator-tank-link-card" key={tank.id}><button type="button" onClick={() => onTankClick?.(tank)}><span><b>{tank.asset_tag}</b><small>{tank.tank_type || "Fuel tank"} · {tank.location || "Location not set"}</small><small className="generator-tank-mapping">Mapped to {generator?.name} · Generator ID: {mappedIds} · Tank ID: {tank.id}</small></span><strong>{reading(level, 0, "%")}</strong></button><div className="faceplate-metric-progress fuel"><div className="faceplate-metric-progress-track" aria-label={`${tank.asset_tag} fuel level ${level ?? 0}%`}><i style={{ width: `${Math.max(0, Math.min(100, level ?? 0))}%` }} /></div></div></div>; })}</div>}
+          {!fuelTanks.length && <div className="generator-tank-empty"><b>No fuel tank linked</b><span>Add a Fuel Tank in Device Administration, select this generator under “Generators this tank serves,” and configure the tank’s &lt;PNUMBER&gt;/FUEL topic.</span></div>}
         </>
       )}
 
@@ -495,7 +618,7 @@ function EquipmentFaceplate({ systemName, ats, generator, nameplate, atsTelemetr
       {extraSection}</>}
       </div>
     </div>
-  </Modal>;
+  </Modal></EquipmentSystemContext.Provider>;
 }
 
 function FuelTankFaceplate({ tank, telemetry, generators, onClose }: { tank: MonitoredAsset; telemetry?: { level_percent?: number; volume_gallons?: number; timestamp?: string; communication_healthy?: boolean }; generators: Generator[]; onClose: () => void }) {
@@ -520,31 +643,35 @@ function FuelTankFaceplate({ tank, telemetry, generators, onClose }: { tank: Mon
   </Modal>;
 }
 
-function UtilityFaceplate({ systemName, leadBreaker, entryBreaker, switchgearName, onClose }: { systemName: string; leadBreaker?: WizardPiece; entryBreaker?: WizardPiece; switchgearName?: string; onClose: () => void }) {
+function UtilityFaceplate({ systemName, utilityName = "Utility", leadBreaker, entryBreaker, transformer, switchgearName, connected = true, energized = true, onClose }: { systemName: string; utilityName?: string; leadBreaker?: WizardPiece; entryBreaker?: WizardPiece; transformer?: WizardPiece; switchgearName?: string; connected?: boolean; energized?: boolean; onClose: () => void }) {
+  const status = !connected ? "NOT CONNECTED" : energized ? "AVAILABLE" : "MAIN OPEN";
+  const kva = typeof transformer?.meta?.kva === "string" ? transformer.meta.kva : "";
+  const voltages = [transformer?.meta?.primaryVoltage, transformer?.meta?.secondaryVoltage].filter((value) => typeof value === "string" && value).join(" – ");
   return <Modal title="" onClose={onClose} className="equipment-detail-modal">
     <button type="button" className="equipment-popup-close" aria-label="Close utility details" onClick={onClose}>x</button>
-    <div className="faceplate-v2" role="dialog" aria-label="Utility details">
+    <div className="faceplate-v2" role="dialog" aria-label={`${utilityName} details`}>
       <header className="faceplate-v2-header">
-        <div><h3>Utility</h3><p className="faceplate-v2-line2">{systemName} | Normal power source</p></div>
+        <div><h3>{utilityName}</h3><p className="faceplate-v2-line2">{systemName} | Normal power source</p></div>
         <span className="faceplate-v2-branch-pill blue">Normal Source</span>
       </header>
-      <div className="faceplate-v2-tag-row"><div className="faceplate-v2-tag">Electrical Utility</div><div className="faceplate-v2-tag">Grid Supply</div></div>
-      <div className="faceplate-v2-banner ready">AVAILABLE</div>
+      <div className="faceplate-v2-tag-row"><div className="faceplate-v2-tag">Electrical Utility</div><div className="faceplate-v2-tag">Grid Supply</div>{transformer && <div className="faceplate-v2-tag">{transformer.name}{kva ? ` · ${kva} kVA` : ""}</div>}</div>
+      <div className={`faceplate-v2-banner ${energized ? "ready" : "offline"}`}>{status}</div>
       <div className="faceplate-v2-section-title">Connection Path</div>
       <div className="faceplate-v2-source-grid">
         <div className="faceplate-v2-source-col">
-          <div className="faceplate-v2-source-box on normal"><span>Source</span><b>Utility</b></div>
+          <div className="faceplate-v2-source-box on normal"><span>Source</span><b>{utilityName}</b></div>
+          {transformer && <div className="faceplate-v2-info-box"><span>Utility Transformer</span><b>{transformer.name}{voltages ? ` (${voltages})` : ""}</b></div>}
           <div className="faceplate-v2-info-box"><span>First Breaker</span><b>{leadBreaker?.name || "Direct connection"}</b></div>
         </div>
         <div className="faceplate-v2-source-col">
-          <div className="faceplate-v2-info-box"><span>Incomer</span><b>{entryBreaker?.name || "Direct connection"}</b></div>
+          <div className="faceplate-v2-info-box"><span>Incomer</span><b>{entryBreaker?.name || leadBreaker?.name || "Direct connection"}</b></div>
           <div className="faceplate-v2-info-box"><span>Feeds</span><b className="normal">{switchgearName || "Switchgear"}</b></div>
         </div>
       </div>
       <div className="faceplate-v2-section-title">Supply Status</div>
       <div className="faceplate-v2-electrical-grid utility-detail-grid">
-        <div className="faceplate-v2-electrical-col"><div className="faceplate-v2-col-title">Source</div><div className="faceplate-v2-row"><span>Type</span><b>UTILITY</b></div><div className="faceplate-v2-row"><span>Status</span><b>AVAILABLE</b></div></div>
-        <div className="faceplate-v2-electrical-col"><div className="faceplate-v2-col-title">Connection</div><div className="faceplate-v2-row"><span>Position</span><b>CLOSED</b></div><div className="faceplate-v2-row"><span>Bus</span><b>ENERGIZED</b></div></div>
+        <div className="faceplate-v2-electrical-col"><div className="faceplate-v2-col-title">Source</div><div className="faceplate-v2-row"><span>Type</span><b>UTILITY</b></div><div className="faceplate-v2-row"><span>Status</span><b>{status}</b></div></div>
+        <div className="faceplate-v2-electrical-col"><div className="faceplate-v2-col-title">Connection</div><div className="faceplate-v2-row"><span>Position</span><b>{energized ? "CLOSED" : "OPEN"}</b></div><div className="faceplate-v2-row"><span>Bus</span><b>{energized ? "ENERGIZED" : "DE-ENERGIZED"}</b></div></div>
       </div>
     </div>
   </Modal>;
@@ -607,11 +734,11 @@ export function SingleLineDiagram({ ats, generators, atsTelemetry, generatorTele
           </div>
           <div className="sld-generators">{generators.map((generator, index) => {
             const data = resolveGeneratorTelemetry(generatorTelemetry, generator.id, generator.name);
-            const running = Boolean(data?.running);
+            const running = generatorIsRunning(data);
             const tone = running ? "emergency-source" : "normal-source";
             return <div className="sld-generator-column" key={generator.id}>
               <button type="button" className={`sld-generator ${tone}`} aria-label={`Open ${generator.name}`} title={`Open ${generator.name}`} onClick={() => onGeneratorClick(generator.id)}>
-                <i>G</i><span>{generator.name}</span><small>{data?.status || "Waiting"}</small>
+                <i>G</i><span>{generator.name}</span><small>{generatorIsRunning(data) ? "RUNNING" : data?.status || "Waiting"}</small>
               </button>
               <span className={`sld-gear-connector ${tone}`} aria-hidden="true" />
               <span className="sld-breaker-with-tag"><BreakerSymbol tone={running ? "emergency" : "tie"} /><div className={`sld-breaker-tag ${tone}`}>52-G{index + 1}</div></span>
@@ -717,10 +844,10 @@ const BREAKER_OR_SWITCH_ICONS = {
 
 const WIZARD_EQUIPMENT_FORMS: Record<string, WizardFormConfig> = {
   container: {
-    kicker: "Container", heading: "Define the container", subtitle: "Switchgear, Main Switchboard, Paralleling Gear, or Distribution Gear.",
+    kicker: "Container", heading: "Define the container", subtitle: "Switchgear, Main Switchboard, Paralleling Gear, Distribution Gear, or Motor Control Panel.",
     rows: [
       [{ kind: "text", key: "name", label: "Name", placeholder: "e.g. Emergency Switchgear" }],
-      [{ kind: "select", key: "containerType", label: "Container Type", options: ["Switchgear", "Main Switchboard", "Paralleling Gear", "Distribution Gear"] }, { kind: "text", key: "voltage", label: "Voltage", placeholder: "480V" }],
+      [{ kind: "select", key: "containerType", label: "Container Type", options: ["Switchgear", "Main Switchboard", "Paralleling Gear", "Distribution Gear", "Motor Control Panel"] }, { kind: "text", key: "voltage", label: "Voltage", placeholder: "480V" }],
       [{ kind: "text", key: "amperage", label: "Amperage (Busbar Rating)", placeholder: "e.g. 2000" }],
       [{ kind: "text", key: "description", label: "Description", placeholder: "Optional" }],
     ],
@@ -738,6 +865,7 @@ const WIZARD_EQUIPMENT_FORMS: Record<string, WizardFormConfig> = {
         { value: "draw-out", label: "Draw-Out", sub: "Can be racked out", icon: BREAKER_STYLE_ICONS.drawOut },
       ] }],
       [{ kind: "select", key: "normalPosition", label: "Normal Position", options: ["Closed", "Open"] }],
+      [{ kind: "select", key: "role", label: "Role", options: ["Feeder", "Main", "Tie"] }],
       [{ kind: "text", key: "frameSize", label: "Frame Size (AF)", placeholder: "800" }, { kind: "text", key: "tripRating", label: "Trip Rating (AT)", placeholder: "700" }],
       [{ kind: "text", key: "ratedVoltage", label: "Rated Voltage", placeholder: "480 V" }, { kind: "text", key: "interruptingRating", label: "Interrupting Rating (kA)", placeholder: "65" }],
       [{ kind: "text", key: "poles", label: "Poles", placeholder: "3" }],
@@ -777,6 +905,32 @@ const WIZARD_EQUIPMENT_FORMS: Record<string, WizardFormConfig> = {
 
 type WizardCircuit = { ckt: number; load: string };
 type WizardPiece = { type: string; name: string; meta?: Record<string, string | WizardCircuit[]> };
+type BulkBreakerRow = {
+  id: number; name: string; deviceType: "breaker" | "switch"; style: "fixed-mount" | "draw-out";
+  normalPosition: "Closed" | "Open"; role: "Feeder" | "Main" | "Tie"; frameSize: string;
+  tripRating: string; ratedVoltage: string; interruptingRating: string; poles: string; switchRating: string;
+};
+let nextBulkBreakerId = 1;
+const newBulkBreakerRow = (): BulkBreakerRow => ({
+  id: nextBulkBreakerId++, name: "", deviceType: "breaker", style: "fixed-mount", normalPosition: "Closed",
+  role: "Feeder", frameSize: "", tripRating: "", ratedVoltage: "", interruptingRating: "", poles: "3", switchRating: "",
+});
+
+/** A utility service feeding the Normal one-line. A site may have several (e.g. Utility Feeder A and B
+ * in a main-tie-main lineup). Stored with the one-line JSON (lines.normal.utilities); each one's first
+ * piece is its entry in the Normal sourceLinks, keyed by its id. The original single source keeps the
+ * id "utility", so one-lines saved before multiple utilities existed load unchanged. */
+type UtilitySource = { id: string; name: string };
+const DEFAULT_UTILITIES: UtilitySource[] = [{ id: "utility", name: "Utility" }];
+const isUtilitySourceId = (id: string) => id === "utility" || id.startsWith("utility-");
+/** The utility list, plus any utility source link saved without a list entry (never drop a wired source). */
+function resolveUtilities(utilities: UtilitySource[] | undefined, sourceLinks: Record<string, string>): UtilitySource[] {
+  const list = utilities?.length ? [...utilities] : [...DEFAULT_UTILITIES];
+  Object.keys(sourceLinks).forEach((id) => { if (isUtilitySourceId(id) && !list.some((item) => item.id === id)) list.push({ id, name: id === "utility" ? "Utility" : id }); });
+  return list;
+}
+/** A breaker/switch whose Role is "Tie": joins two main buses (main-tie-main), normally open. */
+const isTieBreaker = (piece: WizardPiece | undefined) => piece?.type === "breaker" && String(piece.meta?.role || "").toLowerCase() === "tie";
 
 /** A short, human-readable summary of a piece's extra fields for the review table — e.g. a panel
  * shows its voltage/main amps/circuit count, a breaker shows its style and ratings. */
@@ -822,11 +976,46 @@ function summarizeWizardPieceMeta(piece: WizardPiece): string {
 
 type WizardConnectKind = "generator" | "utility" | "ats" | "piece";
 type OneLineKind = "emergency" | "normal";
+/** Which one-line an equipment item belongs to. ATS units are always "both" (they join the two). */
+type PieceLine = OneLineKind | "both";
+const PIECE_LINE_LABEL: Record<PieceLine, string> = { emergency: "Emergency", normal: "Normal", both: "Both" };
+const explicitPieceLine = (piece?: WizardPiece | null): PieceLine | undefined => {
+  const value = piece?.meta?.oneLine;
+  return value === "emergency" || value === "normal" || value === "both" ? value : undefined;
+};
+/** Keeps an item's one-line tag when an edit form rebuilds its meta without it. */
+const keepPieceLine = (existing: WizardPiece, next: WizardPiece): WizardPiece => {
+  const line = explicitPieceLine(existing);
+  return !line || explicitPieceLine(next) ? next : { ...next, meta: { ...(next.meta || {}), oneLine: line } };
+};
+/**
+ * Each item's effective one-line: its saved tag, or — for items saved before tagging existed — inferred
+ * from which one-line's wiring it appears in (both → "both"). Unwired, untagged items stay undefined and
+ * are shown on both one-lines until someone tags them.
+ */
+function resolvePieceLines(
+  pieces: WizardPiece[],
+  lines: Record<OneLineKind, { sourceLinks: Record<string, string>; pieceDownstream: Record<string, string[]> }>,
+  atsDownstream: Record<string, string>,
+): Record<string, PieceLine | undefined> {
+  const wired = (line: OneLineKind) => {
+    const names = new Set<string>([...Object.values(lines[line].sourceLinks), ...Object.values(atsDownstream)]);
+    Object.entries(lines[line].pieceDownstream).forEach(([from, targets]) => { if (targets.length) { names.add(from); targets.forEach((target) => names.add(target)); } });
+    return names;
+  };
+  const emergency = wired("emergency");
+  const normal = wired("normal");
+  return Object.fromEntries(pieces.map((piece) => {
+    const inferred: PieceLine | undefined = emergency.has(piece.name) && normal.has(piece.name) ? "both" : emergency.has(piece.name) ? "emergency" : normal.has(piece.name) ? "normal" : undefined;
+    return [piece.name, explicitPieceLine(piece) || inferred];
+  }));
+}
 function OneLineWizardTab({
   systemId, systemName, ats, generators, monitoredAssets, pieces, addPiece, removePiece, updatePiece,
   sourceLinks, setSourceLink, removeSourceLink, atsDownstream, setAtsDownstreamLink, removeAtsLink, pieceDownstream, setPieceDownstreamLink, removePieceLink,
   reorderPieceLink,
   onGenerate, editPieceRequest, onEditRequestHandled, lineType, onSelectLine, lineStatus, onRebuildLine, atsFeedWarnings,
+  utilities = DEFAULT_UTILITIES, addUtility, updateUtility, removeUtility, pieceLines = {},
 }: {
   systemId: string; systemName: string; ats: ATS[]; generators: Generator[]; monitoredAssets: MonitoredAsset[];
   pieces: WizardPiece[]; addPiece: (piece: WizardPiece) => void; removePiece: (name: string) => void; updatePiece: (oldName: string, piece: WizardPiece) => void;
@@ -839,7 +1028,31 @@ function OneLineWizardTab({
   lineType: OneLineKind | null; onSelectLine: (line: OneLineKind) => void;
   lineStatus: Record<OneLineKind, { hasContent: boolean; generated: boolean }>;
   onRebuildLine: (line: OneLineKind) => void; atsFeedWarnings: string[];
+  utilities?: UtilitySource[]; addUtility?: (name: string) => void; updateUtility?: (id: string, name: string) => void; removeUtility?: (id: string) => void;
+  pieceLines?: Record<string, PieceLine | undefined>;
 }) {
+  // One-line scoping: by default each wizard lists only its own items (plus "Both" and untagged ones),
+  // and Not fed / unconnected checks apply to those only. "Show other one-line" reveals the rest.
+  const [showAllLines, setShowAllLines] = useState(false);
+  const onCurrentLine = (name: string) => { const line = pieceLines[name]; return !lineType || !line || line === "both" || line === lineType; };
+  const linePieces = showAllLines ? pieces : pieces.filter((piece) => onCurrentLine(piece.name));
+  const otherLineCount = pieces.length - pieces.filter((piece) => onCurrentLine(piece.name)).length;
+  const otherLineName = lineType === "emergency" ? "Normal" : "Emergency";
+  const setPieceLine = (piece: WizardPiece, line: PieceLine) => updatePiece(piece.name, { ...piece, meta: { ...(piece.meta || {}), oneLine: line } });
+  const lineTag = (name: string) => { const line = pieceLines[name]; return line ? <em className={`wizard-line-tag line-${line}`}>{PIECE_LINE_LABEL[line]}</em> : null; };
+  const lineSelect = (piece: WizardPiece) => {
+    const saved = explicitPieceLine(piece);
+    const inferred = pieceLines[piece.name];
+    return <select className="wizard-line-select" value={saved || ""} aria-label={`One-line for ${piece.name}`} onChange={(event) => setPieceLine(piece, event.target.value as PieceLine)}>
+      {!saved && <option value="">{inferred ? `${PIECE_LINE_LABEL[inferred]} (auto)` : "Not set"}</option>}
+      <option value="emergency">Emergency</option><option value="normal">Normal</option><option value="both">Both</option>
+    </select>;
+  };
+  const showOtherLineToggle = lineType && otherLineCount > 0
+    ? <label className="wizard-line-toggle"><input type="checkbox" checked={showAllLines} onChange={(event) => setShowAllLines(event.target.checked)} /> Show {otherLineName} one-line equipment ({otherLineCount})</label>
+    : null;
+  const [utilityDraft, setUtilityDraft] = useState<{ id?: string; name: string } | null>(null);
+  const utilityName = (id: string) => utilities.find((item) => item.id === id)?.name || (id === "utility" ? "Utility" : id);
   const [step, setStep] = useState<"start" | "equipment" | "connections">("start");
   const [activeType, setActiveType] = useState<string | null>(null);
   const [formValues, setFormValues] = useState<Record<string, string>>({});
@@ -852,7 +1065,8 @@ function OneLineWizardTab({
   // Kept separate from activeType/formValues (which the form itself reads/writes either way) purely to
   // know, on submit, whether to update this piece in place or add a new one.
   const [editingPiece, setEditingPiece] = useState<WizardPiece | null>(null);
-  const [breakerCreationMode, setBreakerCreationMode] = useState<"unmonitored" | null>(null);
+  const [breakerCreationMode, setBreakerCreationMode] = useState<"unmonitored" | "bulk" | null>(null);
+  const [bulkBreakerRows, setBulkBreakerRows] = useState<BulkBreakerRow[]>(() => [newBulkBreakerRow()]);
   const [connectingFrom, setConnectingFrom] = useState<{ id: string; name: string; kind: WizardConnectKind } | null>(null);
   const [selectedDownstream, setSelectedDownstream] = useState<string | null>(null);
   const [changingDestination, setChangingDestination] = useState<string | null>(null);
@@ -864,7 +1078,7 @@ function OneLineWizardTab({
   const [showOnlyUnconnected, setShowOnlyUnconnected] = useState(false);
   const [replaceLine, setReplaceLine] = useState<OneLineKind | null>(null);
   const [removeConfirm, setRemoveConfirm] = useState<
-    | { kind: "piece" | "source" | "ats" | "piece-link"; key: string; destination?: string; label: string }
+    | { kind: "piece" | "source" | "ats" | "piece-link" | "utility"; key: string; destination?: string; label: string }
     | { kind: "bulk"; items: { kind: "source" | "ats" | "piece-link"; key: string; destination?: string }[]; label: string }
     | null
   >(null);
@@ -942,14 +1156,30 @@ function OneLineWizardTab({
   const availableMonitoredBreakers = monitoredAssets.filter((asset) => asset.asset_type === "breaker"
     && !placedMonitoredBreakerIds.has(asset.id)
     && !pieces.some((piece) => normalizedAssetName(piece.name) === normalizedAssetName(asset.asset_tag)));
-  const promotedPieces = pieces.filter((piece) => monitoredAssetNames.has(normalizedAssetName(piece.name)));
-  const unmonitoredPieces = pieces.filter((piece) => !monitoredAssetNames.has(normalizedAssetName(piece.name)));
+  const promotedPieces = linePieces.filter((piece) => monitoredAssetNames.has(normalizedAssetName(piece.name)));
+  const unmonitoredPieces = linePieces.filter((piece) => !monitoredAssetNames.has(normalizedAssetName(piece.name)));
   const monitoredEquipment = [
-    ...generators.map((item) => ({ key: `generator:${item.id}`, name: item.name, type: "Generator", details: [item.make, item.model, item.rated_kw ? `${item.rated_kw} kW` : ""].filter(Boolean).join(" · ") || "Registered generator", piece: undefined as WizardPiece | undefined })),
-    ...ats.map((item) => ({ key: `ats:${item.id}`, name: item.name, type: "ATS", details: [item.manufacturer, item.model, item.rated_amps ? `${item.rated_amps}A` : ""].filter(Boolean).join(" · ") || "Registered ATS", piece: undefined as WizardPiece | undefined })),
-    ...monitoredAssets.filter((asset) => asset.asset_type === "meter").map((asset) => ({ key: `meter:${asset.id}`, name: asset.asset_tag, type: "Meter", details: [asset.manufacturer, asset.model, asset.measures].filter(Boolean).join(" · ") || "Device Administration meter", piece: undefined as WizardPiece | undefined })),
-    ...promotedPieces.map((piece) => ({ key: `piece:${piece.name}`, name: piece.name, type: WIZARD_EQUIPMENT_TYPES.find((type) => type.key === piece.type)?.label || piece.type, details: `${summarizeWizardPieceMeta(piece)} · Linked in Device Administration`, piece })),
+    ...generators.map((item) => ({ key: `generator:${item.id}`, typeKey: "generator", name: item.name, type: "Generator", details: [item.make, item.model, item.rated_kw ? `${item.rated_kw} kW` : ""].filter(Boolean).join(" · ") || "Registered generator", piece: undefined as WizardPiece | undefined })),
+    ...ats.map((item) => ({ key: `ats:${item.id}`, typeKey: "ats", name: item.name, type: "ATS", details: [item.manufacturer, item.model, item.rated_amps ? `${item.rated_amps}A` : ""].filter(Boolean).join(" · ") || "Registered ATS", piece: undefined as WizardPiece | undefined })),
+    ...monitoredAssets.filter((asset) => asset.asset_type === "meter").map((asset) => ({ key: `meter:${asset.id}`, typeKey: "meter", name: asset.asset_tag, type: "Meter", details: [asset.manufacturer, asset.model, asset.measures].filter(Boolean).join(" · ") || "Device Administration meter", piece: undefined as WizardPiece | undefined })),
+    ...promotedPieces.map((piece) => ({ key: `piece:${piece.name}`, typeKey: piece.type, name: piece.name, type: WIZARD_EQUIPMENT_TYPES.find((type) => type.key === piece.type)?.label || piece.type, details: `${summarizeWizardPieceMeta(piece)} · Linked in Device Administration`, piece })),
   ].filter((item, index, rows) => rows.findIndex((candidate) => normalizedAssetName(candidate.name) === normalizedAssetName(item.name)) === index);
+  // Create Equipment search: filters both lists by name, type ("breakers", "container", "ATS") or details
+  // ("4000", "Main Switchboard"), so a long equipment list need not be scrolled to the end.
+  const [equipmentSearch, setEquipmentSearch] = useState("");
+  const [equipmentTypeFilter, setEquipmentTypeFilter] = useState("all");
+  const equipmentQuery = equipmentSearch.trim().toLowerCase();
+  const equipmentQuerySingular = equipmentQuery.replace(/(es|s)$/, "");
+  const matchesEquipment = (name: string, typeKey: string, typeLabel: string, details: string) =>
+    (equipmentTypeFilter === "all" || equipmentTypeFilter === typeKey)
+    && (!equipmentQuery || [name, typeKey, typeLabel, details].some((value) => {
+      const text = value.toLowerCase();
+      return text.includes(equipmentQuery) || (equipmentQuerySingular.length > 2 && text.includes(equipmentQuerySingular));
+    }));
+  const pieceTypeLabel = (type: string) => WIZARD_EQUIPMENT_TYPES.find((item) => item.key === type)?.label || type;
+  const visibleMonitoredEquipment = monitoredEquipment.filter((item) => matchesEquipment(item.name, item.typeKey, item.type, item.details));
+  const visibleUnmonitoredPieces = unmonitoredPieces.filter((piece) => matchesEquipment(piece.name, piece.type, pieceTypeLabel(piece.type), summarizeWizardPieceMeta(piece)));
+  const equipmentFiltered = Boolean(equipmentQuery) || equipmentTypeFilter !== "all";
   const connKey = (kind: "source" | "ats" | "piece-link", key: string, destination?: string) => `${kind}:${key}:${destination ?? ""}`;
   const toggleConnection = (key: string) => setSelectedConnections((current) => { const next = new Set(current); if (next.has(key)) next.delete(key); else next.add(key); return next; });
   const allConnectionItems: { kind: "source" | "ats" | "piece-link"; key: string; destination?: string; label: string }[] = [
@@ -970,6 +1200,7 @@ function OneLineWizardTab({
     if (removeConfirm.kind === "piece") removePiece(removeConfirm.key);
     else if (removeConfirm.kind === "source") removeSourceLink(removeConfirm.key);
     else if (removeConfirm.kind === "ats") removeAtsLink(removeConfirm.key);
+    else if (removeConfirm.kind === "utility") removeUtility?.(removeConfirm.key);
     else if (removeConfirm.destination) removePieceLink(removeConfirm.key, removeConfirm.destination);
     setRemoveConfirm(null);
   };
@@ -1018,7 +1249,7 @@ function OneLineWizardTab({
   const upstreamFor = (name: string): string[] => {
     const upstream: string[] = [];
     Object.entries(sourceLinks).forEach(([id, destination]) => {
-      if (destination === name) upstream.push(id === "utility" ? "Utility" : generators.find((generator) => generator.id === id)?.name || id);
+      if (destination === name) upstream.push(isUtilitySourceId(id) ? utilityName(id) : generators.find((generator) => generator.id === id)?.name || id);
     });
     Object.entries(atsDownstream).forEach(([id, destination]) => {
       if (destination === name) upstream.push(ats.find((item) => item.id === id)?.name || id);
@@ -1059,7 +1290,7 @@ function OneLineWizardTab({
   };
   const downstreamOptions = !connectingFrom ? [] : [
     ...ats.map((item) => ({ key: item.id, name: item.name, sub: "ATS", existing: currentDestinations.includes(item.name), alreadyFed: upstreamFor(item.name).length > 0 })),
-    ...pieces.map((piece) => ({ key: piece.name, name: piece.name, sub: piece.type, existing: currentDestinations.includes(piece.name), alreadyFed: upstreamFor(piece.name).length > 0 })),
+    ...linePieces.map((piece) => ({ key: piece.name, name: piece.name, sub: piece.type, existing: currentDestinations.includes(piece.name), alreadyFed: upstreamFor(piece.name).length > 0 })),
   ]
     .filter((option) => option.name !== connectingFrom.name && !upstreamNames.includes(option.name))
     .sort((a, b) => Number(b.existing) - Number(a.existing) || targetTypeRank(a.sub) - targetTypeRank(b.sub) || a.name.localeCompare(b.name));
@@ -1076,16 +1307,16 @@ function OneLineWizardTab({
     "generator",
     lineType === "emergency" && Boolean(sourceLinks[generator.id]),
   ));
-  const showUtility = matchesConnectionFilters(
-    "Utility",
+  const filteredUtilities = utilities.filter((utility) => matchesConnectionFilters(
+    utility.name,
     "utility",
-    lineType === "normal" && Boolean(sourceLinks.utility),
-  );
+    lineType === "normal" && Boolean(sourceLinks[utility.id]),
+  ));
   // ATS units belong in both connection overviews. The Normal wizard uses their normal terminals,
   // while downstream wiring remains shared with the Emergency one-line. Previously this list was
   // hidden on Normal even though the same ATS units appeared after selecting another connection item.
   const filteredAts = ats.filter((item) => matchesConnectionFilters(item.name, "ats", Boolean(upstreamFor(item.name).length || atsDownstream[item.id])));
-  const filteredPieces = pieces.filter((piece) => matchesConnectionFilters(piece.name, piece.type, Boolean(upstreamFor(piece.name).length || (pieceDownstream[piece.name] || []).length)));
+  const filteredPieces = linePieces.filter((piece) => matchesConnectionFilters(piece.name, piece.type, Boolean(upstreamFor(piece.name).length || (pieceDownstream[piece.name] || []).length)));
 
   const openEquipmentForm = (key: string) => {
     setEditingPiece(null);
@@ -1170,6 +1401,59 @@ function OneLineWizardTab({
   const tripRating = parseAmpRating(formValues.tripRating);
   const tripExceedsFrame = activeType === "breaker" && formValues.deviceType !== "switch" && frameSize > 0 && tripRating > 0 && tripRating > frameSize;
 
+  const updateBulkBreaker = (id: number, key: keyof BulkBreakerRow, value: string) => {
+    setBulkBreakerRows((current) => current.map((row) => {
+      if (row.id !== id) return row;
+      const next = { ...row, [key]: value } as BulkBreakerRow;
+      if (key === "role" && value === "Tie") next.normalPosition = "Open";
+      return next;
+    }));
+  };
+  const bulkBreakerErrors = (() => {
+    const errors = new Map<number, Record<string, string>>();
+    const addError = (id: number, field: string, message: string) => {
+      const current = errors.get(id) || {};
+      if (!current[field]) errors.set(id, { ...current, [field]: message });
+    };
+    const positiveNumber = (value: string) => /^\d+(?:\.\d+)?$/.test(value.trim()) && Number(value) > 0;
+    const positiveInteger = (value: string) => /^\d+$/.test(value.trim()) && Number(value) > 0;
+    const existingNames = new Set(pieces.map((piece) => normalizedAssetName(piece.name)));
+    const rowNames = new Set<string>();
+    bulkBreakerRows.forEach((row) => {
+      const name = normalizedAssetName(row.name);
+      if (!name) addError(row.id, "name", "Name is required");
+      else if (existingNames.has(name) || rowNames.has(name)) addError(row.id, "name", "Name already exists");
+      else rowNames.add(name);
+      if (row.deviceType === "switch") {
+        if (!positiveNumber(row.switchRating)) addError(row.id, "switchRating", "Enter a positive switch rating.");
+      } else {
+        if (!positiveNumber(row.frameSize)) addError(row.id, "frameSize", "Enter a positive numeric AF value.");
+        if (!positiveNumber(row.tripRating)) addError(row.id, "tripRating", "Enter a positive numeric AT value.");
+        if (positiveNumber(row.frameSize) && positiveNumber(row.tripRating) && Number(row.tripRating) > Number(row.frameSize)) addError(row.id, "tripRating", "Trip AT cannot exceed Frame AF.");
+        if (!positiveNumber(row.ratedVoltage)) addError(row.id, "ratedVoltage", "Enter a positive numeric voltage.");
+        if (!positiveNumber(row.interruptingRating)) addError(row.id, "interruptingRating", "Enter a positive numeric kA value.");
+        if (!positiveInteger(row.poles)) addError(row.id, "poles", "Poles must be a positive whole number.");
+      }
+    });
+    return errors;
+  })();
+  const saveAllBreakers = () => {
+    if (!bulkBreakerRows.length || bulkBreakerErrors.size) return;
+    bulkBreakerRows.forEach((row) => addPiece({
+      type: "breaker", name: row.name.trim(), meta: row.deviceType === "switch" ? {
+        deviceType: "switch", role: row.role, switchRating: row.switchRating,
+      } : {
+        deviceType: "breaker", style: row.style, normalPosition: row.normalPosition, role: row.role,
+        frameSize: row.frameSize, tripRating: row.tripRating, ratedVoltage: row.ratedVoltage,
+        interruptingRating: row.interruptingRating, poles: row.poles,
+      },
+    }));
+    setBulkBreakerRows([newBulkBreakerRow()]);
+    setBreakerCreationMode(null);
+    setActiveType(null);
+    toast.success(`${bulkBreakerRows.length} breaker${bulkBreakerRows.length === 1 ? "" : "s"} created.`);
+  };
+
   const chooseLoadEquipmentType = (equipmentType: { key: string; label: string }) => {
     setSelectedLoadType(equipmentType.key);
     if (!editingPiece) setFormValues({ name: "" });
@@ -1208,6 +1492,8 @@ function OneLineWizardTab({
     const meta: Record<string, string | WizardCircuit[]> = { ...(editingPiece?.meta || {}) };
     if (activeType === "breaker") {
       meta.deviceType = formValues.deviceType || "breaker";
+      // Main = a source main breaker; Tie = joins two main buses (drawn horizontally between them).
+      meta.role = formValues.role || "Feeder";
       if (meta.deviceType === "switch") meta.switchRating = formValues.switchRating || "";
       else {
         meta.style = formValues.style || "fixed-mount";
@@ -1330,7 +1616,7 @@ function OneLineWizardTab({
                     <button type="button" key={item.key} className="wizard-load-type-card" onClick={() => chooseLoadEquipmentType(item)}>
                       <span className="wizard-load-type-icon">
                         {LOAD_EQUIPMENT_IMAGE_ICONS[item.key]
-                          ? <img src={LOAD_EQUIPMENT_IMAGE_ICONS[item.key]} alt="" />
+                          ? <img className={item.key === "general" ? "general-equipment-icon" : undefined} src={LOAD_EQUIPMENT_IMAGE_ICONS[item.key]} alt="" />
                           : item.icon}
                       </span>
                       <b>{item.label}</b>
@@ -1362,8 +1648,50 @@ function OneLineWizardTab({
                     <p>Define a topology-only breaker now. A Superadmin can later monitor it without changing its wiring.</p>
                     <button type="button" className="header-btn primary" onClick={() => setBreakerCreationMode("unmonitored")}>Create unmonitored breaker</button>
                   </section>
+                  <section className="wizard-bulk-breaker-entry">
+                    <h3>Create breakers in bulk</h3>
+                    <p>Enter all breaker and switch details in one table, review them together, then create every row with one save.</p>
+                    <button type="button" className="header-btn primary" onClick={() => setBreakerCreationMode("bulk")}>Open Bulk Breakers</button>
+                  </section>
                 </div>
                 <div className="wizard-form-actions"><button type="button" className="header-btn" onClick={() => setActiveType(null)}>Back</button></div>
+              </div>
+            ) : step === "equipment" && activeType === "breaker" && breakerCreationMode === "bulk" ? (
+              <div className="wizard-bulk-breakers">
+                <div className="wizard-kicker">Breaker/Switch · Bulk entry</div>
+                <div className="wizard-bulk-breaker-heading">
+                  <div><h2>Create all breakers on one page</h2><p>Add one row per breaker or switch. Nothing is created until you select Save All Breakers.</p></div>
+                  <button type="button" className="header-btn" onClick={() => setBulkBreakerRows((current) => [...current, newBulkBreakerRow()])}>+ Add Row</button>
+                </div>
+                <div className="wizard-bulk-breaker-scroll">
+                  <table className="wizard-bulk-breaker-table">
+                    <thead><tr><th>#</th><th>Name *</th><th>Device</th><th>Style</th><th>Normal</th><th>Role</th><th>Frame AF</th><th>Trip AT</th><th>Voltage</th><th>Interrupt kA</th><th>Poles</th><th>Switch A</th><th></th></tr></thead>
+                    <tbody>{bulkBreakerRows.map((row, index) => {
+                      const error = bulkBreakerErrors.get(row.id);
+                      const fieldError = (field: keyof BulkBreakerRow) => error?.[field];
+                      const invalid = (field: keyof BulkBreakerRow) => fieldError(field) ? { "aria-invalid": true as const } : {};
+                      return <tr key={row.id} className={error ? "has-error" : ""}>
+                        <td className="wizard-bulk-row-number">{index + 1}</td>
+                        <td><input {...invalid("name")} aria-label={`Breaker ${index + 1} name`} value={row.name} onChange={(event) => updateBulkBreaker(row.id, "name", event.target.value)} placeholder="e.g. F-1" />{fieldError("name") && <p className="wizard-form-error">{fieldError("name")}</p>}</td>
+                        <td><select value={row.deviceType} onChange={(event) => updateBulkBreaker(row.id, "deviceType", event.target.value)}><option value="breaker">Breaker</option><option value="switch">Switch</option></select></td>
+                        <td><select disabled={row.deviceType === "switch"} value={row.style} onChange={(event) => updateBulkBreaker(row.id, "style", event.target.value)}><option value="fixed-mount">Fixed-Mount</option><option value="draw-out">Draw-Out</option></select></td>
+                        <td><select disabled={row.deviceType === "switch"} value={row.normalPosition} onChange={(event) => updateBulkBreaker(row.id, "normalPosition", event.target.value)}><option>Closed</option><option>Open</option></select></td>
+                        <td><select value={row.role} onChange={(event) => updateBulkBreaker(row.id, "role", event.target.value)}><option>Feeder</option><option>Main</option><option>Tie</option></select></td>
+                        <td><input {...invalid("frameSize")} disabled={row.deviceType === "switch"} inputMode="decimal" value={row.frameSize} onChange={(event) => updateBulkBreaker(row.id, "frameSize", event.target.value)} placeholder="800" />{fieldError("frameSize") && <p className="wizard-form-error">{fieldError("frameSize")}</p>}</td>
+                        <td><input {...invalid("tripRating")} disabled={row.deviceType === "switch"} inputMode="decimal" value={row.tripRating} onChange={(event) => updateBulkBreaker(row.id, "tripRating", event.target.value)} placeholder="700" />{fieldError("tripRating") && <p className="wizard-form-error">{fieldError("tripRating")}</p>}</td>
+                        <td><input {...invalid("ratedVoltage")} disabled={row.deviceType === "switch"} inputMode="decimal" value={row.ratedVoltage} onChange={(event) => updateBulkBreaker(row.id, "ratedVoltage", event.target.value)} placeholder="480" />{fieldError("ratedVoltage") && <p className="wizard-form-error">{fieldError("ratedVoltage")}</p>}</td>
+                        <td><input {...invalid("interruptingRating")} disabled={row.deviceType === "switch"} inputMode="decimal" value={row.interruptingRating} onChange={(event) => updateBulkBreaker(row.id, "interruptingRating", event.target.value)} placeholder="65" />{fieldError("interruptingRating") && <p className="wizard-form-error">{fieldError("interruptingRating")}</p>}</td>
+                        <td><input {...invalid("poles")} disabled={row.deviceType === "switch"} inputMode="numeric" value={row.poles} onChange={(event) => updateBulkBreaker(row.id, "poles", event.target.value)} placeholder="3" />{fieldError("poles") && <p className="wizard-form-error">{fieldError("poles")}</p>}</td>
+                        <td><input {...invalid("switchRating")} disabled={row.deviceType === "breaker"} inputMode="decimal" value={row.switchRating} onChange={(event) => updateBulkBreaker(row.id, "switchRating", event.target.value)} placeholder="800" />{fieldError("switchRating") && <p className="wizard-form-error">{fieldError("switchRating")}</p>}</td>
+                        <td><button type="button" className="wizard-bulk-row-remove" aria-label={`Remove row ${index + 1}`} disabled={bulkBreakerRows.length === 1} onClick={() => setBulkBreakerRows((current) => current.filter((item) => item.id !== row.id))}>×</button></td>
+                      </tr>;
+                    })}</tbody>
+                  </table>
+                </div>
+                <div className="wizard-bulk-breaker-footer">
+                  <span>{bulkBreakerRows.length} row{bulkBreakerRows.length === 1 ? "" : "s"}{bulkBreakerErrors.size ? ` · ${bulkBreakerErrors.size} need attention` : " · Ready to create"}</span>
+                  <div><button type="button" className="header-btn" onClick={() => setBreakerCreationMode(null)}>Back</button><button type="button" className="header-btn primary" disabled={!bulkBreakerRows.length || bulkBreakerErrors.size > 0} onClick={saveAllBreakers}>Save All Breakers ({bulkBreakerRows.length})</button></div>
+                </div>
               </div>
             ) : step === "equipment" && activeForm ? (
               <form onSubmit={submitEquipmentForm}>
@@ -1391,7 +1719,12 @@ function OneLineWizardTab({
                           <p className="wizard-form-error">A piece named "{formValues.name?.trim()}" already exists — pick a different name.</p>
                         )}
                         {field.kind === "select" && (
-                          <select value={formValues[field.key] || field.options[0]} onChange={(event) => field.key === "numberOfSpaces" ? setPanelSpaceCount(event.target.value) : setField(field.key, event.target.value)}>
+                          <select value={formValues[field.key] || field.options[0]} onChange={(event) => {
+                            if (field.key === "numberOfSpaces") { setPanelSpaceCount(event.target.value); return; }
+                            setField(field.key, event.target.value);
+                            // A tie breaker is normally open (main-tie-main); preset it, the user can still change it.
+                            if (field.key === "role" && event.target.value === "Tie") setField("normalPosition", "Open");
+                          }}>
                             {field.options.map((option) => <option key={option} value={option}>{option}</option>)}
                           </select>
                         )}
@@ -1445,37 +1778,55 @@ function OneLineWizardTab({
                     </button>
                   ))}
                 </div>
+                {/* Search / type filter for the lists below; stays in view above the scrolling area. */}
+                <div className="wizard-connection-filters wizard-equipment-filters">
+                  <input type="search" value={equipmentSearch} onChange={(event) => setEquipmentSearch(event.target.value)} placeholder="Search equipment by name, type or details (e.g. F14, breaker, container, 4000)…" aria-label="Search equipment" />
+                  <select value={equipmentTypeFilter} onChange={(event) => setEquipmentTypeFilter(event.target.value)} aria-label="Filter equipment by type">
+                    <option value="all">All types</option>
+                    <option value="generator">Generators</option>
+                    <option value="ats">ATS</option>
+                    <option value="meter">Meters</option>
+                    {WIZARD_EQUIPMENT_TYPES.map((type) => <option value={type.key} key={type.key}>{type.label}</option>)}
+                  </select>
+                  <span className="wizard-equipment-filter-count">
+                    {equipmentFiltered ? `${visibleMonitoredEquipment.length + visibleUnmonitoredPieces.length} of ${monitoredEquipment.length + unmonitoredPieces.length} shown` : `${monitoredEquipment.length + unmonitoredPieces.length} items`}
+                    {equipmentFiltered && <button type="button" onClick={() => { setEquipmentSearch(""); setEquipmentTypeFilter("all"); }}>Clear</button>}
+                  </span>
+                  {showOtherLineToggle}
+                </div>
                 {/* Only the equipment lists scroll; the type cards above and the Back / Switch to Connections footer stay in view. */}
                 <div className="wizard-equipment-list-scroll">
                 <div className="wizard-review-table-wrap wizard-equipment-section monitored">
-                  <div className="wizard-connections-section-title">Monitored Equipment ({monitoredEquipment.length})</div>
+                  <div className="wizard-connections-section-title">Monitored Equipment ({equipmentFiltered ? `${visibleMonitoredEquipment.length} of ${monitoredEquipment.length}` : monitoredEquipment.length})</div>
                   <p className="wizard-connections-hint">Pulled automatically from Device Administration. Generators, ATS units, and bound meters are maintained there.</p>
-                  {monitoredEquipment.length ? <div className="wizard-review-table-scroll"><table className="wizard-review-table">
-                    <thead><tr><th>Name</th><th>Type</th><th>Details</th><th>Actions</th></tr></thead>
-                    <tbody>{monitoredEquipment.map((item) => <tr key={item.key}><td>{item.name}</td><td><span className="wizard-monitoring-badge">Monitored · {item.type}</span></td><td className="wizard-review-details">{item.details}</td><td>{item.piece ? <button type="button" className="wizard-review-edit" onClick={() => openEditForm(item.piece!)}>Edit topology item</button> : <span className="wizard-managed-label">Managed in Device Administration</span>}</td></tr>)}</tbody>
-                  </table></div> : <p className="operations-empty">No monitored generators, ATS units, or meters are registered.</p>}
+                  {visibleMonitoredEquipment.length ? <div className="wizard-review-table-scroll"><table className="wizard-review-table">
+                    <thead><tr><th>Name</th><th>Type</th><th>One-line</th><th>Details</th><th>Actions</th></tr></thead>
+                    <tbody>{visibleMonitoredEquipment.map((item) => <tr key={item.key}><td>{item.name}</td><td><span className="wizard-monitoring-badge">Monitored · {item.type}</span></td><td>{item.piece ? lineSelect(item.piece) : <span className="wizard-managed-label">{item.typeKey === "generator" ? "Emergency" : item.typeKey === "ats" ? "Both" : "—"}</span>}</td><td className="wizard-review-details">{item.details}</td><td>{item.piece ? <button type="button" className="wizard-review-edit" onClick={() => openEditForm(item.piece!)}>Edit topology item</button> : <span className="wizard-managed-label">Managed in Device Administration</span>}</td></tr>)}</tbody>
+                  </table></div> : <p className="operations-empty">{equipmentFiltered && monitoredEquipment.length ? "No monitored equipment matches this search." : "No monitored generators, ATS units, or meters are registered."}</p>}
                 </div>
                 {unmonitoredPieces.length > 0 && (
                   <div className="wizard-review-table-wrap">
-                    <div className="wizard-connections-section-title">Unmonitored Equipment ({unmonitoredPieces.length})</div>
-                    <p className="wizard-connections-hint">Created in this wizard. Add a matching asset tag in Device Administration later to monitor an item without rebuilding its one-line topology.</p>
+                    <div className="wizard-connections-section-title">Unmonitored Equipment ({equipmentFiltered ? `${visibleUnmonitoredPieces.length} of ${unmonitoredPieces.length}` : unmonitoredPieces.length})</div>
+                    <p className="wizard-connections-hint">Created in this wizard. Add a matching asset tag in Device Administration later to monitor an item without rebuilding its one-line topology. Set One-line to Emergency, Normal or Both so each wizard lists only its own equipment.</p>
+                    {equipmentFiltered && !visibleUnmonitoredPieces.length && <p className="operations-empty">No unmonitored equipment matches this search.</p>}
                     {/* Grouped by type (Container, Breaker, Transformer, Panel, Equipment, Area Served),
                         in the same order as the Create Equipment cards above, instead of one long table
                         mixing every type together — each group gets its own heading and stays that
                         piece's own table, so the Type column (now redundant with the heading) is gone. */}
                     {WIZARD_EQUIPMENT_TYPES.map((typeInfo) => {
-                      const group = unmonitoredPieces.filter((piece) => piece.type === typeInfo.key);
+                      const group = visibleUnmonitoredPieces.filter((piece) => piece.type === typeInfo.key);
                       if (!group.length) return null;
                       return (
                         <div className="wizard-review-group" key={typeInfo.key}>
                           <div className="wizard-review-group-title">{typeInfo.label} ({group.length})</div>
                           <div className="wizard-review-table-scroll">
                             <table className="wizard-review-table">
-                              <thead><tr><th>Name</th><th>Details</th><th>Actions</th></tr></thead>
+                              <thead><tr><th>Name</th><th>One-line</th><th>Details</th><th>Actions</th></tr></thead>
                               <tbody>
                                 {group.map((piece) => (
                                   <tr key={piece.name}>
                                     <td>{piece.name}</td>
+                                    <td>{lineSelect(piece)}</td>
                                     <td className="wizard-review-details">{summarizeWizardPieceMeta(piece)}</td>
                                     <td>
                                       <div className="wizard-review-actions">
@@ -1525,7 +1876,7 @@ function OneLineWizardTab({
                         {groupOptions.map((option) => (
                           <button type="button" key={option.key} className={`wizard-connection-card${selectedDownstream === option.name ? " selected" : ""}${option.existing ? " already-connected" : option.alreadyFed ? " already-fed" : ""}`} onClick={() => { setSelectedDownstream(option.name); setAddingAnotherFeed(false); }}>
                             <span className="wizard-connection-badge ats"><IconATS size={13} /></span>
-                            <span className="wizard-connection-text"><b>{option.name}</b><small>{option.existing ? `✓ Current connection · ${option.sub}` : option.alreadyFed ? `Already fed · ${option.sub}` : option.sub}</small></span>
+                            <span className="wizard-connection-text"><b>{option.name}{option.sub !== "ATS" && lineTag(option.name)}</b><small>{option.existing ? `✓ Current connection · ${option.sub}` : option.alreadyFed ? `Already fed · ${option.sub}` : option.sub}</small></span>
                           </button>
                         ))}
                       </div>
@@ -1547,9 +1898,10 @@ function OneLineWizardTab({
                     {WIZARD_EQUIPMENT_TYPES.map((type) => <option value={type.key} key={type.key}>{type.label}</option>)}
                   </select>
                   <label><input type="checkbox" checked={showOnlyUnconnected} onChange={(event) => setShowOnlyUnconnected(event.target.checked)} /> Show only unconnected</label>
+                  {showOtherLineToggle}
                 </div>
                 <p>Items with a ✓ are already wired — click to review or change them.</p>
-                <div className="wizard-connections-section-title">Sources ({generators.length + 1})</div>
+                <div className="wizard-connections-section-title">Sources ({generators.length + utilities.length})</div>
                 <div className="wizard-equipment-grid wizard-connections-grid">
                   {filteredGenerators.map((generator) => (
                     <button type="button" key={generator.id} className="wizard-connection-card" disabled={lineType !== "emergency"} onClick={() => startConnecting({ id: generator.id, name: generator.name, kind: "generator" })}>
@@ -1557,10 +1909,25 @@ function OneLineWizardTab({
                       <span className="wizard-connection-text"><b>{generator.name}</b><small>{lineType !== "emergency" ? "Emergency source · Available only in Emergency one-line" : sourceLinks[generator.id] ? `Feeds ${sourceLinks[generator.id]}` : "⚠ Not connected"}</small></span>
                     </button>
                   ))}
-                  {showUtility && <button type="button" className="wizard-connection-card" disabled={lineType !== "normal"} onClick={() => startConnecting({ id: "utility", name: "Utility", kind: "utility" })}>
-                    <span className="wizard-connection-badge utility"><IconBolt size={13} /></span>
-                    <span className="wizard-connection-text"><b>Utility</b><small>{lineType !== "normal" ? "Normal source · Available only in Normal one-line" : sourceLinks.utility ? `Feeds ${sourceLinks.utility}` : "⚠ Not connected"}</small></span>
-                  </button>}
+                  {filteredUtilities.map((utility) => (
+                    <div className="wizard-utility-source" key={utility.id}>
+                      <button type="button" className="wizard-connection-card" disabled={lineType !== "normal"} onClick={() => startConnecting({ id: utility.id, name: utility.name, kind: "utility" })}>
+                        <span className="wizard-connection-badge utility"><IconBolt size={13} /></span>
+                        <span className="wizard-connection-text"><b>{utility.name}</b><small>{lineType !== "normal" ? "Normal source · Available only in Normal one-line" : sourceLinks[utility.id] ? `Feeds ${sourceLinks[utility.id]}` : "⚠ Not connected"}</small></span>
+                      </button>
+                      {lineType === "normal" && updateUtility && removeUtility && <div className="wizard-utility-source-actions">
+                        <button type="button" onClick={() => setUtilityDraft({ id: utility.id, name: utility.name })}>Edit</button>
+                        <button type="button" className="danger" disabled={utilities.length <= 1} title={utilities.length <= 1 ? "At least one utility source must remain." : undefined} onClick={() => setRemoveConfirm({ kind: "utility", key: utility.id, label: utility.name })}>Remove</button>
+                      </div>}
+                    </div>
+                  ))}
+                  {/* A second (third, ...) utility service, e.g. Utility Feeder B in a main-tie-main lineup. */}
+                  {lineType === "normal" && addUtility && (
+                    <button type="button" className="wizard-connection-card wizard-add-utility-card" onClick={() => setUtilityDraft({ name: `Utility ${String.fromCharCode(65 + utilities.length)}` })}>
+                      <span className="wizard-connection-badge utility">+</span>
+                      <span className="wizard-connection-text"><b>Add utility source</b><small>Another utility service, e.g. main-tie-main</small></span>
+                    </button>
+                  )}
                 </div>
                 <div className="wizard-connections-section-title">ATS ({ats.length})</div>
                 <div className="wizard-equipment-grid wizard-connections-grid">
@@ -1572,7 +1939,7 @@ function OneLineWizardTab({
                   ))}
                   {!ats.length && <p className="operations-empty">No ATS units registered for this system.</p>}
                 </div>
-                <div className="wizard-connections-section-title">Equipment ({pieces.length})</div>
+                <div className="wizard-connections-section-title">Equipment ({linePieces.length})</div>
                 <p className="wizard-connections-hint">Select any item to review its current wiring, change it, remove it, or add another feed where supported.</p>
                 {/* Grouped by type (Container, Breaker, Transformer, Panel, Equipment, Area Served), same
                     order and headings as Create Equipment's own review table — a flat list mixing every
@@ -1588,10 +1955,11 @@ function OneLineWizardTab({
                           const linked = pieceDownstream[piece.name] || [];
                           const upstream = upstreamFor(piece.name);
                           const isLoad = piece.type === "equipment" || piece.type === "area";
+                          const otherLine = !onCurrentLine(piece.name);
                           return (
-                            <button type="button" key={piece.name} className="wizard-connection-card" onClick={() => startConnecting({ id: `piece:${piece.name}`, name: piece.name, kind: "piece" })}>
+                            <button type="button" key={piece.name} className={`wizard-connection-card${otherLine ? " other-line" : ""}`} onClick={() => startConnecting({ id: `piece:${piece.name}`, name: piece.name, kind: "piece" })}>
                               <span className="wizard-connection-badge ats"><IconATS size={13} /></span>
-                              <span className="wizard-connection-text"><b>{piece.name}</b><small>{isLoad ? (upstream.length ? `Fed from ${upstream.join(", ")}` : "⚠ Not fed") : `${upstream.length ? `Fed from ${upstream.join(", ")}` : "⚠ Not fed"} · ${linked.length ? `Feeds ${linked.join(", ")}` : "Feeds —"}`}</small></span>
+                              <span className="wizard-connection-text"><b>{piece.name}{lineTag(piece.name)}</b><small>{otherLine ? `${otherLineName} one-line only — not part of this one-line` : isLoad ? (upstream.length ? `Fed from ${upstream.join(", ")}` : "⚠ Not fed") : `${upstream.length ? `Fed from ${upstream.join(", ")}` : "⚠ Not fed"} · ${linked.length ? `Feeds ${linked.join(", ")}` : "Feeds —"}`}</small></span>
                             </button>
                           );
                         })}
@@ -1630,14 +1998,14 @@ function OneLineWizardTab({
                         categories as the Equipment grid and the Created Equipment review table above —
                         instead of the three broad wiring stages, so e.g. every feeder/breaker connection
                         lands under one "Breaker Connections" heading regardless of what stage made it. */}
-                    {generators.length > 0 && Object.keys(sourceLinks).some((id) => id !== "utility") && (
+                    {generators.length > 0 && Object.keys(sourceLinks).some((id) => !isUtilitySourceId(id)) && (
                       <div className="wizard-review-group">
-                        <div className="wizard-review-group-title">Generator Connections ({Object.keys(sourceLinks).filter((id) => id !== "utility").length})</div>
+                        <div className="wizard-review-group-title">Generator Connections ({Object.keys(sourceLinks).filter((id) => !isUtilitySourceId(id)).length})</div>
                         <div className="wizard-review-table-scroll">
                           <table className="wizard-review-table wizard-review-table-checkable">
                             <thead><tr><th /><th>From</th><th>To</th><th /></tr></thead>
                             <tbody>
-                              {Object.entries(sourceLinks).filter(([id]) => id !== "utility").map(([id, destination]) => {
+                              {Object.entries(sourceLinks).filter(([id]) => !isUtilitySourceId(id)).map(([id, destination]) => {
                                 const fromLabel = generators.find((generator) => generator.id === id)?.name || id;
                                 const key = connKey("source", id);
                                 return (
@@ -1654,19 +2022,21 @@ function OneLineWizardTab({
                         </div>
                       </div>
                     )}
-                    {sourceLinks.utility && (
+                    {Object.keys(sourceLinks).some(isUtilitySourceId) && (
                       <div className="wizard-review-group">
-                        <div className="wizard-review-group-title">Utility Connections (1)</div>
+                        <div className="wizard-review-group-title">Utility Connections ({Object.keys(sourceLinks).filter(isUtilitySourceId).length})</div>
                         <div className="wizard-review-table-scroll">
                           <table className="wizard-review-table wizard-review-table-checkable">
                             <thead><tr><th /><th>From</th><th>To</th><th /></tr></thead>
                             <tbody>
-                              <tr>
-                                <td><input type="checkbox" checked={selectedConnections.has(connKey("source", "utility"))} onChange={() => toggleConnection(connKey("source", "utility"))} /></td>
-                                <td>Utility</td>
-                                <td>{sourceLinks.utility === "End" ? "End of line" : sourceLinks.utility}</td>
-                                <td><button type="button" className="wizard-review-remove" onClick={() => setRemoveConfirm({ kind: "source", key: "utility", label: `Utility → ${sourceLinks.utility === "End" ? "End of line" : sourceLinks.utility}` })}>Remove</button></td>
-                              </tr>
+                              {Object.entries(sourceLinks).filter(([id]) => isUtilitySourceId(id)).map(([id, destination]) => (
+                                <tr key={`utility-${id}`}>
+                                  <td><input type="checkbox" checked={selectedConnections.has(connKey("source", id))} onChange={() => toggleConnection(connKey("source", id))} /></td>
+                                  <td>{utilityName(id)}</td>
+                                  <td>{destination === "End" ? "End of line" : destination}</td>
+                                  <td><button type="button" className="wizard-review-remove" onClick={() => setRemoveConfirm({ kind: "source", key: id, label: `${utilityName(id)} → ${destination === "End" ? "End of line" : destination}` })}>Remove</button></td>
+                                </tr>
+                              ))}
                             </tbody>
                           </table>
                         </div>
@@ -1803,7 +2173,7 @@ function OneLineWizardTab({
         {removeConfirm && (
           <Modal title="Remove" onClose={() => setRemoveConfirm(null)}>
             <p style={{ margin: "0 0 18px", fontSize: 13, color: "var(--text-dim)" }}>
-              Remove <b style={{ color: "var(--text)" }}>{removeConfirm.label}</b>? {removeConfirm.kind === "piece" ? "This also clears any connections wired to it." : "This can be re-wired again from Connections."}
+              Remove <b style={{ color: "var(--text)" }}>{removeConfirm.label}</b>? {removeConfirm.kind === "piece" ? "This also clears any connections wired to it." : removeConfirm.kind === "utility" ? "This also removes its source connection from the one-line." : "This can be re-wired again from Connections."}
             </p>
             <div className="modal-actions">
               <button type="button" className="header-btn" onClick={() => setRemoveConfirm(null)}>Cancel</button>
@@ -1811,6 +2181,22 @@ function OneLineWizardTab({
             </div>
           </Modal>
         )}
+        {utilityDraft !== null && (utilityDraft.id ? updateUtility : addUtility) && <Modal title={utilityDraft.id ? "Edit utility source" : "Add utility source"} onClose={() => setUtilityDraft(null)}>
+          <form onSubmit={(event) => {
+            event.preventDefault();
+            const name = utilityDraft.name.trim();
+            const duplicate = utilities.some((item) => item.id !== utilityDraft.id && item.name.trim().toLowerCase() === name.toLowerCase());
+            if (!name || duplicate) return;
+            if (utilityDraft.id) updateUtility?.(utilityDraft.id, name);
+            else addUtility?.(name);
+            setUtilityDraft(null);
+          }}>
+            <p className="wizard-connections-hint">A separate utility service (e.g. Utility Feeder B). Connect it to its own utility transformer / main breaker, then to its main switchboard. Two main switchboards joined by a breaker with Role = Tie draw side by side as a main-tie-main lineup.</p>
+            <div className="form-row"><label>Name *</label><input autoFocus required value={utilityDraft.name} onChange={(event) => setUtilityDraft((current) => current ? { ...current, name: event.target.value } : current)} placeholder="e.g. Utility Feeder B" /></div>
+            {utilities.some((item) => item.id !== utilityDraft.id && item.name.trim().toLowerCase() === utilityDraft.name.trim().toLowerCase()) && <p className="form-error">A utility source with this name already exists.</p>}
+            <div className="modal-actions"><button type="button" className="header-btn" onClick={() => setUtilityDraft(null)}>Cancel</button><button type="submit" className="header-btn primary" disabled={!utilityDraft.name.trim()}>{utilityDraft.id ? "Save changes" : "Add utility"}</button></div>
+          </form>
+        </Modal>}
         {monitorTarget && monitorPlan && <Modal title={`Move ${monitorTarget.name} to Monitored Equipment?`} className="wizard-monitor-modal" onClose={() => !saveMonitoredAsset.isPending && setMonitorTarget(null)}>
           <p className="wizard-monitor-intro">This registers <b>{monitorTarget.name}</b> as a monitored breaker in Device Administration. Its place on the one-line and all of its connections stay exactly as they are.</p>
           <dl className="wizard-monitor-summary">{monitorPlan.rows.map(([label, value]) => <Fragment key={label}><dt>{label}</dt><dd>{value}</dd></Fragment>)}</dl>
@@ -2119,7 +2505,7 @@ function SpaceGlyph({ size = 32 }: { size?: number }) {
 /** Every container type offered in the wizard (Switchgear, Main Switchboard, Paralleling Gear,
  * Distribution Gear) is a bus with feeders, so all of them get the same dashed-box-plus-bus one-line
  * treatment (see WizardDistGearNode) once at least one feeder is wired. */
-const GEAR_CONTAINER_TYPES = ["Switchgear", "Main Switchboard", "Paralleling Gear", "Distribution Gear"];
+const GEAR_CONTAINER_TYPES = ["Switchgear", "Main Switchboard", "Paralleling Gear", "Distribution Gear", "Motor Control Panel"];
 function isGearContainerNode(node: WizardTreeNode, piece: WizardPiece | undefined): boolean {
   const containerType = typeof piece?.meta?.containerType === "string" ? piece.meta.containerType : "";
   return node.type === "container" && GEAR_CONTAINER_TYPES.includes(containerType) && node.children.length > 0;
@@ -2292,7 +2678,7 @@ function WizardTreeNodeView({ node, pieces, onViewSchedule, tone, parentLabel }:
   const clickable = Boolean(piece);
   const equipmentImage = equipmentImageIcon(piece, node.name);
   const loadIcon = equipmentImage
-    ? <img className="wizard-load-box-equipment-image" src={equipmentImage} alt="" />
+    ? <img className={`wizard-load-box-equipment-image${equipmentImage === generalIcon ? " general-equipment-icon" : ""}`} src={equipmentImage} alt="" />
     : WIZARD_LOAD_BOX_ICONS[node.type];
 
   // ATS records live outside the wizard-piece collection, so without this explicit lookup a nested
@@ -2300,14 +2686,15 @@ function WizardTreeNodeView({ node, pieces, onViewSchedule, tone, parentLabel }:
   // on the main spine and open the same equipment faceplate when it is clicked.
   if (nestedAts) {
     const nestedTelemetry = atsTelemetryFor(nestedAts);
+    const nestedLive = hasLiveTelemetry(nestedTelemetry);
     const nestedTone = atsBranchTone(nestedTelemetry);
     const nestedEmergency = nestedTone === "emergency";
     const nestedDeenergized = nestedTone === "deenergized";
     return (
       <div className="wizard-branch-tree-node wizard-nested-ats-node">
-        <div className={`sld-ats result-ats-node wizard-nested-ats ${nestedDeenergized ? "deenergized" : nestedEmergency ? "on-emergency" : "on-normal"}`}>
-          <button type="button" className="sld-switch" aria-label={`Open ${nestedAts.name}: ${nestedDeenergized ? "de-energized" : nestedEmergency ? "connected to emergency" : "connected to normal"}`} onClick={() => openAts(nestedAts)}>
-            <span className={`sld-terminal normal-terminal ${!nestedEmergency && !nestedDeenergized ? "active" : ""}`}>N</span>
+        <div className={`sld-ats result-ats-node wizard-nested-ats ${!nestedLive ? "no-data" : nestedDeenergized ? "deenergized" : nestedEmergency ? "on-emergency" : "on-normal"}`}>
+          <button type="button" className="sld-switch" aria-label={`Open ${nestedAts.name}: ${!nestedLive ? "no live data" : nestedDeenergized ? "de-energized" : nestedEmergency ? "connected to emergency" : "connected to normal"}`} onClick={() => openAts(nestedAts)}>
+            <span className={`sld-terminal normal-terminal ${nestedLive && !nestedEmergency && !nestedDeenergized ? "active" : ""}`}>N</span>
             <span className={`sld-terminal emergency-terminal ${nestedEmergency ? "active" : ""}`}>E</span>
             <i className="sld-arm" />
             <span className="sld-terminal load-terminal" aria-hidden="true" />
@@ -2510,6 +2897,9 @@ function useFitScale<C extends HTMLElement, T extends HTMLElement>() {
   // positive, reachable by .wizard-result-modal-body's scroll) while content with room to spare gets
   // pushed toward the middle by exactly the leftover space, in one formula with no separate branch.
   const [offset, setOffset] = useState({ x: 0, y: 0 });
+  // The content's natural (un-scaled) size, so callers can reserve its real scaled footprint in layout:
+  // a CSS transform doesn't change layout size, so without that the scroll container never scrolls.
+  const [natural, setNatural] = useState({ width: 0, height: 0 });
 
   useLayoutEffect(() => {
     const container = containerRef.current;
@@ -2536,6 +2926,7 @@ function useFitScale<C extends HTMLElement, T extends HTMLElement>() {
         // ceiling likewise avoids a very simple tree (few feeders, wide page) blowing up oversized.
         const appliedScale = Math.min(1.6, Math.max(0.55, fit));
         setScale(appliedScale);
+        setNatural((current) => current.width === naturalWidth && current.height === naturalHeight ? current : { width: naturalWidth, height: naturalHeight });
         setOffset({
           x: Math.max(0, (availableWidth - naturalWidth * appliedScale) / 2),
           y: Math.max(0, (availableHeight - naturalHeight * appliedScale) / 2),
@@ -2559,7 +2950,7 @@ function useFitScale<C extends HTMLElement, T extends HTMLElement>() {
     };
   }, []);
 
-  return { containerRef, contentRef, scale, offset };
+  return { containerRef, contentRef, scale, offset, natural };
 }
 
 function ResultBranchModal({
@@ -2573,7 +2964,7 @@ function ResultBranchModal({
   const powerTone = atsBranchTone(atsTelemetry);
   const emergency = powerTone === "emergency";
   const deenergized = powerTone === "deenergized";
-  const { containerRef, contentRef, scale, offset } = useFitScale<HTMLDivElement, HTMLDivElement>();
+  const { containerRef, contentRef, scale, offset, natural } = useFitScale<HTMLDivElement, HTMLDivElement>();
   const [diagramZoom, setDiagramZoom] = useState(1);
   const changeDiagramZoom = (change: number) => setDiagramZoom((current) => Math.min(2, Math.max(0.5, Number((current + change).toFixed(1)))));
   // Same faceplate the ATS grid's own switch opens (see SingleLineDiagram/onAtsClick) — this drill-down
@@ -2581,22 +2972,13 @@ function ResultBranchModal({
   // already looking at its downstream tree.
   const [showFaceplate, setShowFaceplate] = useState(false);
 
-  // A single, unbranched downstream leaf gets a specific title/subtitle ("ATS-01 — Exit Lighting" /
-  // "Single panel with schedule"); a branching feed (multiple targets anywhere in the tree) falls
-  // back to a leaf count instead, since there's no single downstream name to summarize it by.
+  // A single, unbranched downstream leaf gets a specific title ("ATS-01 — Exit Lighting").
+  // The branch header intentionally shows only the upstream feeder (for example,
+  // "Fed from F21 on GEN SWBD"); downstream feed counts are not shown there.
   const singleLeaf = tree.length === 1 && tree[0].children.length === 0 && tree[0].name !== "End of line" ? tree[0] : undefined;
-  const singleLeafPiece = singleLeaf ? pieces.find((piece) => piece.name === singleLeaf.name) : undefined;
-  const singleLeafCircuits = singleLeafPiece?.type === "panel" ? (singleLeafPiece.meta?.circuits as WizardCircuit[] | undefined) : undefined;
+  const feederContainer = pieces.find((piece) => piece.type === "container" && (pieceDownstream[piece.name] || []).includes(feederLabel));
 
   const title = singleLeaf ? `${ats.name} — ${singleLeaf.name}` : ats.name;
-  const branchSummary = !tree.length
-    ? "No downstream configured"
-    : singleLeaf
-    ? `${singleLeafCircuits?.length ? "Single panel with schedule" : `Single ${WIZARD_PIECE_TYPE_DESCRIPTION[singleLeafPiece?.type || ""] || "load"}`}`
-    : tree[0].name === "End of line"
-    ? "End of line"
-    : `${countWizardTreeLeaves(tree)} downstream feed${countWizardTreeLeaves(tree) === 1 ? "" : "s"}`;
-
   return (
     <>
     <Modal title="" onClose={onClose} className="wizard-result-modal wizard-branch-modal">
@@ -2615,13 +2997,16 @@ function ResultBranchModal({
             {tree[0] && tree[0].name !== "End of line" && <><span>›</span><b>{tree[0].name}</b></>}
           </nav>
           <h3>{title}</h3>
-          <p className="wizard-result-modal-meta">Fed from {feederLabel} on GEN SWBD · {branchSummary}</p>
+          <p className="wizard-result-modal-meta">Fed from {feederLabel}{feederContainer ? ` on ${feederContainer.name}` : ""}</p>
         </div>
         <div className={`wizard-branch-diagram power-${powerTone}`} ref={containerRef}>
           {/* transformOrigin "top left": translate (see offset in useFitScale) shifts the already-scaled
               box by a fixed, never-negative pixel amount to center it when there's room, so scale must
               grow/shrink from that same top-left corner — a "center" origin would instead expand the box
               in all directions including back into negative territory, undoing the offset's guarantee. */}
+          {/* The sizer takes up the diagram's real zoomed footprint, so zooming in makes the page body
+              scroll (horizontally and vertically) instead of the enlarged diagram running off-screen. */}
+          <div className="wizard-branch-diagram-sizer" style={natural.width ? { width: offset.x + natural.width * scale * diagramZoom, height: offset.y + natural.height * scale * diagramZoom } : undefined}>
           <div className="wizard-branch-diagram-fit" ref={contentRef} style={{ transform: `translate(${offset.x}px, ${offset.y}px) scale(${scale * diagramZoom})`, transformOrigin: "top left" }}>
             <div className="wizard-branch-ats-glyph">
               {/* Name above the switch, not below it — the downstream wire (WizardBranchConnector,
@@ -2658,6 +3043,7 @@ function ResultBranchModal({
               </div>
             )}
           </div>
+          </div>
         </div>
       </div>
     </Modal>
@@ -2668,7 +3054,6 @@ function ResultBranchModal({
         atsTelemetry={atsTelemetry}
         connectedLoads={connectedLoads}
         fedFromLabel={feederLabel}
-        alwaysShowSourceAvailability
         onClose={() => setShowFaceplate(false)}
       />
     )}
@@ -2676,7 +3061,7 @@ function ResultBranchModal({
   );
 }
 
-function ResultPanelScheduleModal({ piece, emergency, fedFrom, customerLogo, customerName, onClose, onSave, existingNames = [] }: { piece: WizardPiece; emergency: boolean; fedFrom: string; customerLogo?: string | null; customerName?: string; onClose: () => void; onSave?: (oldName: string, piece: WizardPiece) => void; existingNames?: string[] }) {
+function ResultPanelScheduleModal({ piece, emergency, fedFrom, monitored, customerLogo, customerName, onClose, onSave, existingNames = [] }: { piece: WizardPiece; emergency: boolean; fedFrom: string; monitored: boolean; customerLogo?: string | null; customerName?: string; onClose: () => void; onSave?: (oldName: string, piece: WizardPiece) => void; existingNames?: string[] }) {
   const [activeTab, setActiveTab] = useState<DetailTab>("details");
   const [showDocumentPreview, setShowDocumentPreview] = useState(false);
   const [editing, setEditing] = useState(false);
@@ -2729,11 +3114,15 @@ function ResultPanelScheduleModal({ piece, emergency, fedFrom, customerLogo, cus
       <div className="wizard-result-modal-body equipment-popup-fixed">
         <div className="wizard-panel-schedule-header">
           <div><h3>{piece.name}</h3>
-          <p className="wizard-result-modal-meta">{piece.type === "panel" ? `Panel${voltage ? ` · ${voltage}` : ""}${mainAmps ? ` · ${mainAmps}A Main` : ""}` : isTransformer ? `Transformer${transformerKva ? ` · ${transformerKva} kVA` : ""}` : piece.type === "area" ? "Area served" : String(piece.meta?.equipmentType || "Equipment load")}</p></div>
+          <p className="wizard-result-modal-meta">{piece.type === "panel" ? "Panel" : isTransformer ? `Transformer${transformerKva ? ` · ${transformerKva} kVA` : ""}` : piece.type === "area" ? "Area served" : String(piece.meta?.equipmentType || "Equipment load")}</p></div>
           {onSave && !editing && !isTransformer && <button type="button" className="header-btn primary" onClick={() => { setActiveTab("details"); setEditing(true); }}>Edit</button>}
           {editing && <div className="panel-inline-edit-actions"><button type="button" onClick={cancelEdit}>Cancel</button><button type="button" className="primary" onClick={saveEdit}>Save</button></div>}
         </div>
-        <div className={`wizard-result-banner ${emergency ? "emergency" : "ready"}`}>Energized · {emergency ? "Emergency" : "Normal"}</div>
+        {piece.type === "panel" && <div className="faceplate-v2-tag-row">
+          <div className="faceplate-v2-tag"><span>Rated Voltage</span><b>{voltage || "—"}</b></div>
+          <div className="faceplate-v2-tag"><span>Rated Amps</span><b>{mainAmps ? `${mainAmps} A` : "—"}</b></div>
+        </div>}
+        <div className={`wizard-result-banner ${monitored ? emergency ? "emergency" : "ready" : "offline"}`}>{monitored ? `ENERGIZED · ${emergency ? "EMERGENCY" : "NORMAL"}` : "NOT MONITORED"}</div>
         <EquipmentRecordTabs recordKey={`wizard-piece:${piece.type}:${piece.name}`} active={activeTab} onChange={setActiveTab} generatedDocument={generatedDocument} />
         {/* Only this region scrolls — the name, status banner and tabs above stay in place. For a panel
             the Fed From / Circuits rows and the schedule heading stay too; only the circuit rows scroll. */}
@@ -2748,6 +3137,7 @@ function ResultPanelScheduleModal({ piece, emergency, fedFrom, customerLogo, cus
         {/* Plain label/value rows, not a colored badge — this is reference info, not a status to call
             attention to (the banner above already does that job). */}
         <div className="wizard-panel-schedule-info">
+          <div className="wizard-panel-schedule-info-row"><span>Monitoring</span><b>{monitored ? "Live monitored" : "Not monitored"}</b></div>
           <div className="wizard-panel-schedule-info-row"><span>Fed From</span><b>{fedFrom}</b></div>
           {piece.type === "panel" ? <div className="wizard-panel-schedule-info-row"><span>Circuits Used</span><b>{usedCount} of {circuits.length}</b></div> : isTransformer ? <>
             <div className="wizard-panel-schedule-info-row"><span>Primary Voltage</span><b>{primaryVoltage || "—"}</b></div>
@@ -2782,8 +3172,8 @@ function ResultPanelScheduleModal({ piece, emergency, fedFrom, customerLogo, cus
       <button type="button" className="equipment-popup-close" aria-label="Close preview" onClick={() => setShowDocumentPreview(false)}>x</button>
       <div className="panel-document-toolbar"><button type="button" onClick={() => downloadPanelSchedulePdf(piece, fedFrom, emergency, customerLogo, customerName)}>↓ Download PDF</button></div>
       <article className="panel-document-sheet">
-        <header className="panel-document-brand"><div className="panel-document-logos"><div className="panel-document-logo cpc-brand-logo"><img src="/images/cpc-logo.png" alt="CPC" /></div>{customerLogo && <div className="panel-document-logo customer-brand-logo"><img src={customerLogo} alt={`${customerName || "Customer"} logo`} /></div>}</div><div><strong>CPC</strong><span>{customerName || "Critical Infrastructure. Managed."}</span></div><small>Equipment Document<br />Generated {new Date().toLocaleDateString()}</small></header>
-        <div className="panel-document-title"><div><span>Electrical Distribution</span><h2>{piece.name} — Panel Schedule</h2></div><b className={emergency ? "emergency" : "normal"}>{emergency ? "Emergency" : "Normal"}</b></div>
+        <header className="panel-document-brand"><div className="panel-document-logos"><div className="panel-document-logo cpc-brand-logo"><img src="/images/cpc-logo.png" alt="CPC" /></div>{customerLogo && <div className="panel-document-logo customer-brand-logo"><img src={customerLogo} alt={`${customerName || "Customer"} logo`} /></div>}</div><small>Equipment Document<br />Generated {new Date().toLocaleDateString()}</small></header>
+        <div className="panel-document-title"><div><span>Electrical Distribution</span><h2>{piece.name} — Panel Schedule</h2></div></div>
         <div className="panel-document-meta"><span>Panel Name<b>{piece.name}</b></span><span>Rated Voltage<b>{voltage || "—"}</b></span><span>Rated Amperage<b>{mainAmps ? `${mainAmps}A` : "—"}</b></span></div>
         <table><thead><tr><th>CKT</th><th>Load Description</th><th>CKT</th><th>Load Description</th></tr></thead><tbody>
           {Array.from({ length: Math.max(odd.length, even.length) }).map((_, row) => <tr key={row}><td>{odd[row]?.ckt ?? ""}</td><td className={odd[row]?.load?.toLowerCase() === "spare" ? "spare" : ""}>{cleanPanelText(odd[row]?.load)}</td><td>{even[row]?.ckt ?? ""}</td><td className={even[row]?.load?.toLowerCase() === "spare" ? "spare" : ""}>{cleanPanelText(even[row]?.load)}</td></tr>)}
@@ -2798,18 +3188,38 @@ function ResultPanelScheduleModal({ piece, emergency, fedFrom, customerLogo, cus
 function ResultLegendEquipmentSymbol({ kind }: { kind: string }) {
   if (kind === "utility") return <span className="legend-equipment-symbol utility actual"><span className="legend-utility-diagram"><UtilityTowerSymbol size={36} /></span></span>;
   if (kind === "generator") return <span className="legend-equipment-symbol generator actual"><span className="legend-generator-diagram">G</span></span>;
-  if (kind === "bus") return <span className="legend-equipment-symbol bus actual"><span className="legend-switchgear-diagram"><i /><b>BUS</b></span></span>;
+  // Switchgear: the one-line's dashed gear box with its label and energized bus bar feeding breakers below.
+  if (kind === "bus") return <span className="legend-equipment-symbol switchgear actual"><svg width="44" height="38" viewBox="0 0 44 38" fill="none" aria-hidden="true">
+    <rect x="1" y="1" width="42" height="36" rx="5" stroke="#3b82f6" strokeWidth="1.2" strokeDasharray="3 2" />
+    <text x="5" y="9" fill="#3b82f6" fontSize="6.5" fontWeight="800" fontFamily="Arial, sans-serif">BUS</text>
+    <rect x="5" y="14" width="34" height="4" rx="2" fill="#22c55e" />
+    <path d="M11 18V32M22 18V32M33 18V32" stroke="#22c55e" strokeWidth="2" />
+  </svg></span>;
   if (kind === "breaker") return <span className="legend-equipment-symbol breaker actual"><BreakerSymbol tone="normal" size={38} strokeWidthPx={3} centered /></span>;
+  // Load / area served: the same pointed-top hexagon the one-line draws at each terminal load.
+  if (kind === "load") return <span className="legend-equipment-symbol load actual"><svg width="30" height="34" viewBox="0 0 56 64" fill="none" aria-hidden="true"><polygon points="28,2 53,16.5 53,47.5 28,62 3,47.5 3,16.5" stroke="#22c55e" strokeWidth="4" strokeLinejoin="miter" /></svg></span>;
+  if (kind === "drawout") return <span className="legend-equipment-symbol drawout actual"><DrawoutBreakerGlyph tone="normal" /></span>;
   if (kind === "switch") return <span className="legend-equipment-symbol breaker actual"><SwitchSymbol tone="normal" size={38} strokeWidthPx={3} /></span>;
-  if (kind === "ats") return <span className="legend-equipment-symbol ats actual"><span className="sld-ats on-normal legend-ats-diagram"><span className="sld-switch"><span className="sld-terminal normal-terminal active">N</span><span className="sld-terminal emergency-terminal">E</span><i className="sld-arm" /><span className="sld-terminal load-terminal" /></span></span></span>;
+  // ATS: the one-line's switch box — N and E source terminals on top, the arm swung from N down to the load terminal.
+  if (kind === "ats") return <span className="legend-equipment-symbol ats actual"><svg width="40" height="40" viewBox="0 0 40 40" fill="none" aria-hidden="true">
+    <rect x="1.5" y="1.5" width="37" height="37" rx="5" fill="#5b6b82" stroke="#cbd5e1" strokeWidth="2" />
+    <line x1="12" y1="12" x2="20" y2="25" stroke="#cbd5e1" strokeWidth="2.4" strokeLinecap="round" />
+    <circle cx="12" cy="11" r="5.5" fill="#5b6b82" stroke="#e2e8f0" strokeWidth="1.6" />
+    <circle cx="28" cy="11" r="5.5" fill="#5b6b82" stroke="#e2e8f0" strokeWidth="1.6" />
+    <circle cx="20" cy="29" r="6" fill="#5b6b82" stroke="#e2e8f0" strokeWidth="1.6" />
+    <text x="12" y="13.6" textAnchor="middle" fill="#fff" fontSize="7" fontWeight="800" fontFamily="Arial, sans-serif">N</text>
+    <text x="28" y="13.6" textAnchor="middle" fill="#fff" fontSize="7" fontWeight="800" fontFamily="Arial, sans-serif">E</text>
+  </svg></span>;
   if (kind === "transformer") return <span className="legend-equipment-symbol transformer actual"><TransformerSymbol size={32} /></span>;
+  // Same rounded box + blue three-line schedule glyph the one-line draws for a panel load.
+  if (kind === "panel") return <span className="legend-equipment-symbol panel actual"><span className="legend-panel-box">{WIZARD_LOAD_BOX_ICON_PANEL}</span></span>;
   return <span className={`legend-equipment-symbol ${kind}`}>{kind === "unmonitored" ? <b>NM</b> : kind === "offpage" ? <><b>LOAD</b><i>→</i></> : kind === "spare" ? <SpareBreakerGlyph size={28} /> : kind === "space" ? <SpaceGlyph size={28} /> : <i />}</span>;
 }
 
 function ResultLegendModal({ onClose }: { onClose: () => void }) {
   const [tab, setTab] = useState<"equipment" | "status" | "flow">("equipment");
   const symbols = [
-    ["utility", "Utility"], ["generator", "Generator"], ["bus", "Switchgear / Bus"], ["breaker", "Breaker"], ["switch", "Switch (disconnect / isolation)"],
+    ["utility", "Utility"], ["generator", "Generator"], ["bus", "Switchgear / Bus"], ["breaker", "Breaker"], ["drawout", "Draw-Out Breaker"], ["switch", "Switch (disconnect / isolation)"],
     ["ats", "ATS (N / E)"], ["transformer", "Transformer"], ["panel", "Panel"], ["mcc", "MCC"], ["load", "Load"],
     ["offpage", "Off-page Connector"], ["spare", "Spare"], ["space", "Space"], ["unmonitored", "Not Monitored"],
   ] as const;
@@ -2910,6 +3320,7 @@ type BreakerDetailData = {
   interruptingRating?: string;
   poles?: string;
   isSwitch?: boolean;
+  monitored?: boolean;
 };
 
 /** "800" → "800 AF"; nothing entered → "—". */
@@ -2940,6 +3351,7 @@ function configuredBreakerPosition(piece: WizardPiece | undefined, monitored: bo
  * highlighted-circle-then-popup interaction on the paper one-line reference. */
 function BreakerDetailModal({ detail, onClose }: { detail: BreakerDetailData; onClose: () => void }) {
   const [activeTab, setActiveTab] = useState<DetailTab>("details");
+  const isUnmonitored = detail.monitored === false;
   const subtitle = [detail.derived ? "Auto-derived" : "Configured", detail.style, detail.role].filter(Boolean).join(" · ");
   return (
     <Modal title="" onClose={onClose} className="wizard-result-modal wizard-panel-schedule-modal">
@@ -2947,13 +3359,14 @@ function BreakerDetailModal({ detail, onClose }: { detail: BreakerDetailData; on
       <div className="wizard-result-modal-body equipment-popup-fixed">
         <div className="wizard-panel-schedule-header"><h3>{detail.name}</h3>
         <p className="wizard-result-modal-meta">{subtitle}</p></div>
-        <div className={`wizard-result-banner ${detail.position === "Open" ? "open" : detail.emergency ? "emergency" : "ready"}`}>{detail.position.toUpperCase()}{detail.position === "Closed" ? (detail.emergency ? " · EMERGENCY" : " · NORMAL") : ""}</div>
+        <div className={`wizard-result-banner ${isUnmonitored ? "offline" : detail.position === "Open" ? "open" : detail.emergency ? "emergency" : "ready"}`}>{isUnmonitored ? "NOT MONITORED" : `${detail.position.toUpperCase()}${detail.position === "Closed" ? (detail.emergency ? " · EMERGENCY" : " · NORMAL") : ""}`}</div>
         <EquipmentRecordTabs recordKey={`breaker:${detail.key}`} active={activeTab} onChange={setActiveTab} />
         {activeTab === "details" && <div className="equipment-popup-scroll">
         <div className="wizard-panel-schedule-info">
           {detail.role && <div className="wizard-panel-schedule-info-row"><span>Role</span><b>{detail.role}</b></div>}
           <div className="wizard-panel-schedule-info-row"><span>Style</span><b>{detail.style}</b></div>
-          <div className="wizard-panel-schedule-info-row"><span>Position</span><b>{detail.position}</b></div>
+          <div className="wizard-panel-schedule-info-row"><span>Monitoring</span><b>{isUnmonitored ? "Not monitored" : "Live monitored"}</b></div>
+          <div className="wizard-panel-schedule-info-row"><span>Position</span><b>{isUnmonitored ? "Not monitored" : detail.position}</b></div>
           {/* Every nameplate field is always listed; anything not entered shows "—" (as the
               transformer popup does) instead of the row disappearing. */}
           {detail.isSwitch
@@ -2974,11 +3387,11 @@ function BreakerDetailModal({ detail, onClose }: { detail: BreakerDetailData; on
   );
 }
 
-type ContainerDetailData = { piece: WizardPiece; feeds: string[]; feedsLabel?: string; poweredBy?: string };
+type ContainerDetailData = { piece: WizardPiece; feeds: string[]; feedsLabel?: string; poweredBy?: string; monitored?: boolean };
 
 /** Popup for a container box itself (switchgear, distribution gear, etc.) — opened by clicking its
  * label, wherever it appears: the main spine's "GEN SWBD" or any nested box in a downstream branch. */
-function ContainerDetailModal({ piece, feeds, feedsLabel = "Feeders", poweredBy, onClose }: { piece: WizardPiece; feeds: string[]; feedsLabel?: string; poweredBy?: string; onClose: () => void }) {
+function ContainerDetailModal({ piece, feeds, feedsLabel = "Feeders", poweredBy, monitored, onClose }: { piece: WizardPiece; feeds: string[]; feedsLabel?: string; poweredBy?: string; monitored?: boolean; onClose: () => void }) {
   const [activeTab, setActiveTab] = useState<DetailTab>("details");
   const containerType = typeof piece.meta?.containerType === "string" ? piece.meta.containerType : "";
   const voltage = typeof piece.meta?.voltage === "string" ? piece.meta.voltage : "";
@@ -2990,10 +3403,11 @@ function ContainerDetailModal({ piece, feeds, feedsLabel = "Feeders", poweredBy,
       <div className="wizard-result-modal-body equipment-popup-fixed">
         <div className="wizard-panel-schedule-header"><h3>{piece.name}</h3>
         <p className="wizard-result-modal-meta">{containerType || "Container"}</p></div>
-        <div className="wizard-result-banner ready">{busCount ? `${busCount} BUS${busCount === "1" ? "" : "ES"}` : "CONTAINER"} · {feeds.length} {feedsLabel.toUpperCase()}</div>
+        <div className={`wizard-result-banner ${monitored === false ? "offline" : "ready"}`}>{monitored === false ? "NOT MONITORED" : `${busCount ? `${busCount} BUS${busCount === "1" ? "" : "ES"}` : "CONTAINER"} · ${feeds.length} ${feedsLabel.toUpperCase()}`}</div>
         <EquipmentRecordTabs recordKey={`container:${piece.name}`} active={activeTab} onChange={setActiveTab} />
         {activeTab === "details" && <div className="equipment-popup-scroll">
         <div className="wizard-panel-schedule-info">
+          <div className="wizard-panel-schedule-info-row"><span>Monitoring</span><b>{monitored === false ? "Not monitored" : "Live monitored"}</b></div>
           {poweredBy && <div className="wizard-panel-schedule-info-row"><span>Fed From</span><b>{poweredBy}</b></div>}
           <div className="wizard-panel-schedule-info-row"><span>Container Type</span><b>{containerType || "—"}</b></div>
           <div className="wizard-panel-schedule-info-row"><span>Voltage</span><b>{voltageWithUnit}</b></div>
@@ -3064,11 +3478,12 @@ export function ResultTab({ systemId, ...props }: React.ComponentProps<typeof Re
 }
 
 function ResultTabBody({
-  systemName, customerLogo, customerName, ats, generators, monitoredAssets, atsTelemetry, generatorTelemetry, pieces, emergencySourceLinks, normalSourceLinks, atsDownstream, pieceDownstream, normalPieceDownstream, generated, onUpdatePiece,
-}: { systemName: string; customerLogo?: string | null; customerName?: string; ats: ATS[]; generators: Generator[]; monitoredAssets: MonitoredAsset[]; atsTelemetry?: AtsTelemetry[]; generatorTelemetry?: GeneratorTelemetry[]; pieces: WizardPiece[]; emergencySourceLinks: Record<string, string>; normalSourceLinks: Record<string, string>; atsDownstream: Record<string, string>; pieceDownstream: Record<string, string[]>; normalPieceDownstream?: Record<string, string[]>; generated: boolean; onUpdatePiece?: (oldName: string, piece: WizardPiece) => void }) {
+  systemName, customerLogo, customerName, ats, generators, monitoredAssets, atsTelemetry, generatorTelemetry, fuelTankTelemetry, pieces, emergencySourceLinks, normalSourceLinks, utilities, atsDownstream, pieceDownstream, normalPieceDownstream, generated, onUpdatePiece,
+}: { utilities?: UtilitySource[]; systemName: string; customerLogo?: string | null; customerName?: string; ats: ATS[]; generators: Generator[]; monitoredAssets: MonitoredAsset[]; atsTelemetry?: AtsTelemetry[]; generatorTelemetry?: GeneratorTelemetry[]; fuelTankTelemetry?: FuelTankTelemetry[]; pieces: WizardPiece[]; emergencySourceLinks: Record<string, string>; normalSourceLinks: Record<string, string>; atsDownstream: Record<string, string>; pieceDownstream: Record<string, string[]>; normalPieceDownstream?: Record<string, string[]>; generated: boolean; onUpdatePiece?: (oldName: string, piece: WizardPiece) => void }) {
   const [openAts, setOpenAts] = useState<ATS | null>(null);
   const [openGenerator, setOpenGenerator] = useState<Generator | null>(null);
-  const [utilityOpen, setUtilityOpen] = useState(false);
+  // Key of the Normal-spine segment whose utility popup is open (one per utility service).
+  const [utilityOpen, setUtilityOpen] = useState<string | null>(null);
   const [branchAts, setBranchAts] = useState<ATS | null>(null);
   const [scheduleView, setScheduleView] = useState<{ piece: WizardPiece; tone: BranchPowerTone; fedFrom: string } | null>(null);
   const [spineZoom, setSpineZoom] = useState(1);
@@ -3078,7 +3493,10 @@ function ResultTabBody({
   const [containerDetail, setContainerDetail] = useState<ContainerDetailData | null>(null);
   const monitoredNames = useMemo(() => new Set(monitoredAssets.map((asset) => asset.asset_tag.trim().toLowerCase().replace(/[^a-z0-9]+/g, ""))), [monitoredAssets]);
   const isMonitored = (name: string) => monitoredNames.has(name.trim().toLowerCase().replace(/[^a-z0-9]+/g, ""));
+  const hasConfirmedLiveTelemetry = Boolean(generatorTelemetry?.some(hasLiveTelemetry) || atsTelemetry?.some(hasLiveTelemetry));
   const normalTopology = normalPieceDownstream || pieceDownstream;
+  const fuelTanks = monitoredAssets.filter((asset) => asset.asset_type === "fuel_tank");
+  const generatorAssets = monitoredAssets.filter((asset) => asset.asset_type === "generator");
   const openAtsConnectedLoads = useMemo(
     () => connectedLoadNamesForAts(openAts, atsDownstream, pieceDownstream, monitoredAssets),
     [openAts, atsDownstream, pieceDownstream, monitoredAssets],
@@ -3089,9 +3507,9 @@ function ResultTabBody({
   // click-highlight state, instead of threading these handlers through every level of recursion.
   const inspectorApi = useMemo<OneLineInspectorApi>(() => ({
     selectedBreakerKey: breakerDetail?.key ?? null,
-    openBreaker: setBreakerDetail,
+    openBreaker: (detail) => setBreakerDetail({ ...detail, monitored: isMonitored(detail.name) }),
     selectedContainerName: containerDetail?.piece.name ?? null,
-    openContainer: setContainerDetail,
+    openContainer: (detail) => setContainerDetail({ ...detail, monitored: isMonitored(detail.piece.name) }),
     isMonitored,
     atsForName: (name) => ats.find((item) => item.name.toLowerCase() === name.toLowerCase() || item.id.toLowerCase() === name.toLowerCase()),
     atsTelemetryFor: (item) => resolveAtsTelemetry(atsTelemetry, item.id, item.name),
@@ -3142,14 +3560,12 @@ function ResultTabBody({
   // boundary reads as the actual switchgear enclosure rather than swallowing the generators themselves.
   const generatorViews = generators.map((generator, index) => {
     const data = resolveGeneratorTelemetry(generatorTelemetry, generator.id, generator.name);
-    const running = Boolean(data?.running);
+    const live = hasLiveTelemetry(data);
+    const running = live && generatorIsRunning(data);
     // Structural tone keeps the exact tuned lead/tail connector heights from the real one-line
     // diagram (emergency-source/normal-source). "standby" only overrides the *color* on top of
     // that — the G icon stays green when ready, but the wire/breaker read grey (de-energized)
     // until this generator is actually running and pushing power.
-    const structuralTone: "emergency-source" | "normal-source" = running ? "emergency-source" : "normal-source";
-    const lineClass = running ? structuralTone : `${structuralTone} standby`;
-    const breakerTone: "emergency" | "tie" = running ? "emergency" : "tie";
     // The real breaker(s) this generator is actually wired to (Connections step: Generator → Breaker →
     // Breaker → ...), not a phantom that merely happens to share the generator's own name. A chain like
     // Generator → GEN #1-SKID (Fixed-Mount) → 52-G1 (Draw-Out) → GEN SWBD models a local disconnect at
@@ -3170,7 +3586,19 @@ function ResultTabBody({
       else if (!entryBreaker) { entryBreaker = piece; break; }
       current = (pieceDownstream[current] || [])[0];
     }
-    return { generator, data, running, structuralTone, lineClass, breakerTone, leadBreaker, entryBreaker, index };
+    // A wired generator is not necessarily feeding the bus.  Its source is live only when the
+    // generator is running and every configured generator-path breaker is closed.
+    const leadPosition = leadBreaker
+      ? configuredBreakerPosition(leadBreaker, isMonitored(leadBreaker.name), running ? "Closed" : "Open")
+      : "Closed";
+    const entryPosition = entryBreaker
+      ? configuredBreakerPosition(entryBreaker, isMonitored(entryBreaker.name), running ? "Closed" : "Open")
+      : "Closed";
+    const pathEnergized = running && leadPosition === "Closed" && entryPosition === "Closed";
+    const sourceVisualClass = pathEnergized ? "emergency-source" : "standby";
+    const lineClass = sourceVisualClass;
+    const breakerTone: "emergency" | "tie" = pathEnergized ? "emergency" : "tie";
+    return { generator, data, live, running, pathEnergized, sourceVisualClass, lineClass, breakerTone, leadBreaker, entryBreaker, index };
   });
   // Nothing renders here by default just because the equipment exists — a generator only shows once
   // it's actually wired to something (sourceLinks), and an ATS only shows once a wired source's chain
@@ -3180,37 +3608,113 @@ function ResultTabBody({
   // load yet (atsDownstream) — that's separate, still shown as "Not Wired" inside an otherwise-visible
   // ATS box below.
   const wiredGeneratorViews = generatorViews.filter(({ generator }) => Boolean(emergencySourceLinks[generator.id]));
-  // Every breaker wired in series between Utility and the first non-breaker (normally the main
-  // switchgear), e.g. Utility -> b1 -> sw. The Normal spine draws each of them on the incomer.
-  const utilityIncomers: WizardPiece[] = [];
-  if (normalSourceLinks.utility) {
+  const energizedGeneratorViews = wiredGeneratorViews.filter(({ pathEnergized }) => pathEnergized);
+  // ---- Normal one-line model -------------------------------------------------------------------
+  // One "segment" per main bus: a utility service -> its incomer chain (breakers and transformers,
+  // e.g. Utility A -> T-A -> MAIN-A) -> its main switchboard. A breaker with Role = Tie joining two main
+  // switchboards (main-tie-main) is drawn horizontally between their segments, and a switchboard reached
+  // only through a tie still gets its own segment. A site with a single utility is one segment, drawn
+  // exactly as before.
+  const utilityList = resolveUtilities(utilities, normalSourceLinks);
+  const normalPiece = (name: string) => pieces.find((item) => item.name === name);
+  const hasNormalSource = utilityList.some((utility) => Boolean(normalSourceLinks[utility.id]));
+  type NormalSegment = { key: string; utility?: UtilitySource; incomers: WizardPiece[]; bus?: WizardPiece; viaTie: boolean };
+  type NormalTie = { piece: WizardPiece; from: string; to: string };
+  const normalSegments: NormalSegment[] = [];
+  const normalTies: NormalTie[] = [];
+  const walkIncomers = (start: string): { incomers: WizardPiece[]; bus?: WizardPiece } => {
+    const incomers: WizardPiece[] = [];
     const seen = new Set<string>();
-    let current: string | undefined = normalSourceLinks.utility;
-    while (current && !seen.has(current)) {
+    let current: string | undefined = start;
+    while (current && current !== "End" && !seen.has(current)) {
       seen.add(current);
-      const piece = pieces.find((item) => item.name === current);
-      if (piece?.type !== "breaker") break;
-      utilityIncomers.push(piece);
+      const piece = normalPiece(current);
+      if (!piece) break;
+      if (piece.type === "container") return { incomers, bus: piece };
+      if (piece.type !== "breaker" && piece.type !== "transformer") break;
+      incomers.push(piece);
       current = (normalTopology[current] || [])[0];
     }
+    return { incomers };
+  };
+  if (spineSource === "normal") {
+    utilityList.forEach((utility) => {
+      const start = normalSourceLinks[utility.id];
+      if (!start) return;
+      const walked = walkIncomers(start);
+      // Older diagrams: the incomer chain may stop before a container while the switchgear is still
+      // wired elsewhere in the graph — keep drawing that switchgear for the first utility.
+      const bus = walked.bus || (!normalSegments.length ? switchgear : undefined);
+      if (bus && normalSegments.some((segment) => segment.bus?.name === bus.name)) return;
+      normalSegments.push({ key: utility.id, utility, incomers: walked.incomers, bus, viaTie: false });
+    });
+    if (!normalSegments.length) normalSegments.push({ key: utilityList[0]?.id || "utility", utility: utilityList[0], incomers: [], bus: switchgear, viaTie: false });
+    for (let index = 0; index < normalSegments.length; index += 1) {
+      const bus = normalSegments[index].bus;
+      if (!bus) continue;
+      for (const childName of normalTopology[bus.name] || []) {
+        const tie = normalPiece(childName);
+        if (!tie || !isTieBreaker(tie) || normalTies.some((item) => item.piece.name === tie.name)) continue;
+        const target = (normalTopology[tie.name] || []).map(normalPiece).find((piece) => piece?.type === "container" && piece.name !== bus.name);
+        if (!target) continue;
+        let targetIndex = normalSegments.findIndex((segment) => segment.bus?.name === target.name);
+        if (targetIndex < 0) {
+          normalSegments.splice(index + 1, 0, { key: `tie-${target.name}`, incomers: [], bus: target, viaTie: true });
+          targetIndex = index + 1;
+        } else if (targetIndex > index + 1) {
+          // Keep tied switchboards next to each other so the tie can be drawn between them.
+          const [moved] = normalSegments.splice(targetIndex, 1);
+          normalSegments.splice(index + 1, 0, moved);
+          targetIndex = index + 1;
+        }
+        normalTies.push({ piece: tie, from: normalSegments[index].key, to: normalSegments[targetIndex].key });
+      }
+    }
   }
+  const tieBetween = (left: NormalSegment, right: NormalSegment) =>
+    normalTies.find((tie) => (tie.from === left.key && tie.to === right.key) || (tie.from === right.key && tie.to === left.key));
+  // Ties actually drawn between two adjacent segments; any other tie stays an ordinary feeder column.
+  const drawnTieNames = new Set(normalSegments.slice(1).map((segment, index) => tieBetween(normalSegments[index], segment)?.piece.name).filter(Boolean) as string[]);
+  // Energized = fed from its own utility through closed incomer breakers, or through a closed tie
+  // from an energized neighbour. A tie defaults to Open (N.O.), every other breaker to Closed.
+  const positionOf = (piece: WizardPiece) => configuredBreakerPosition(piece, isMonitored(piece.name), isTieBreaker(piece) ? "Open" : "Closed");
+  const ownSourceSegments = new Set(normalSegments.filter((segment) =>
+    segment.utility && normalSourceLinks[segment.utility.id] && segment.incomers.every((piece) => piece.type !== "breaker" || positionOf(piece) === "Closed"),
+  ).map((segment) => segment.key));
+  const energizedSegments = new Set(ownSourceSegments);
+  for (let changed = true; changed;) {
+    changed = false;
+    normalTies.forEach((tie) => {
+      if (positionOf(tie.piece) !== "Closed" || energizedSegments.has(tie.from) === energizedSegments.has(tie.to)) return;
+      energizedSegments.add(energizedSegments.has(tie.from) ? tie.to : tie.from);
+      changed = true;
+    });
+  }
+  const segmentLabel = (key: string) => normalSegments.find((segment) => segment.key === key)?.bus?.name || key;
+  // Main-tie-main interlock: a closed tie with both buses also on their own utility parallels the sources.
+  const paralleledTies = normalTies.filter((tie) => positionOf(tie.piece) === "Closed" && ownSourceSegments.has(tie.from) && ownSourceSegments.has(tie.to));
+  // Kept for the code below that still reads a single utility (Emergency view, legacy popup paths).
+  const utilityIncomers: WizardPiece[] = (normalSegments[0]?.incomers || []).filter((piece) => piece.type === "breaker");
   const utilityLeadBreaker: WizardPiece | undefined = utilityIncomers[0];
   const utilityEntryBreaker: WizardPiece | undefined = utilityIncomers[1];
   // Utility belongs exclusively to the Normal diagram. Keeping this active while the Emergency tab
   // is selected was the direct cause of the Normal incomer being drawn across the Emergency one-line.
-  const utilityWired = spineSource === "normal" && Boolean(normalSourceLinks.utility);
+  const utilityWired = spineSource === "normal" && hasNormalSource;
   const hasWiredSources = utilityWired || wiredGeneratorViews.length > 0;
-  const busIsUtilityOnly = utilityWired && wiredGeneratorViews.length === 0;
-  const busToneClass = busIsUtilityOnly ? "normal" : "emergency";
+  const hasLiveNormalPower = Boolean(atsTelemetry?.some((data) => hasLiveTelemetry(data) && data.connected_source === "UTILITY" && data.utility_available === true));
+  const busIsUtilityOnly = utilityWired && hasLiveNormalPower && energizedGeneratorViews.length === 0;
+  const busTone: BranchPowerTone = busIsUtilityOnly ? "normal" : energizedGeneratorViews.length > 0 ? "emergency" : "deenergized";
+  const busToneClass = branchLineClass(busTone);
+  const resultPowerClass = busTone === "emergency" ? "emergency" : busTone === "normal" ? "normal" : "standby";
   const reachableFromSources = new Set<string>();
   const reachGraph = spineSource === "normal" ? normalTopology : pieceDownstream;
   const reachStack = [...activeReachable];
   // A normal-side branch can be assembled before its Utility incomer is connected (for example,
   // GEN SWBD -> F1 -> ATS).  Keep that configured branch visible in the Normal result so the user
-  // can review it; the existing utilityWired styling still renders the bus/wires as disconnected.
-  // Once Utility is linked, source-based reachability remains authoritative and detached branches
+  // can review it; the bus/wires still render as disconnected.
+  // Once a utility is linked, source-based reachability remains authoritative and detached branches
   // are not presented as if they were energized from that source.
-  if (spineSource === "normal" && !normalSourceLinks.utility) {
+  if (spineSource === "normal" && !hasNormalSource) {
     const downstreamNames = new Set(Object.values(normalTopology).flat());
     reachStack.push(...Object.keys(normalTopology).filter((name) => !downstreamNames.has(name)));
   }
@@ -3221,59 +3725,64 @@ function ResultTabBody({
     reachStack.push(...(reachGraph[name] || []));
   }
   const wiredAts = ats.filter((item) => reachableFromSources.has(item.name));
-  // Normal bus feeders, built from the switchgear's own connections in their wired order (mirrors the
-  // Emergency spine's emergencyFeederColumns). A breaker on the bus is always drawn: as the feeder of
-  // the ATS it serves, or as a spare when nothing is wired to it yet — it is never pushed down into
-  // the "Normal-only loads" box just because its load hasn't been connected.
-  // "load" columns are bus feeders serving non-ATS equipment (e.g. F7 -> DP-N1, F8 -> CH-1, TIE -> MSB-B).
-  // They sit on the main bus in wired order beside the ATS feeders, instead of being moved into the
-  // detached "Normal-only loads" box (which now only holds loads not wired from this bus).
+  // Bus feeders per segment, in their wired order (mirrors the Emergency spine's columns). A breaker on
+  // a bus is always drawn: as the feeder of the ATS it serves, as a "load" column for non-ATS equipment
+  // (e.g. F7 -> DP-N1, F8 -> CH-1), or as a spare when nothing is wired to it yet. The "Normal-only
+  // loads" box only holds loads that are not wired from any main bus.
   type NormalFeederColumn = { kind: "ats"; ats: ATS; feederPiece?: WizardPiece } | { kind: "spare"; feederPiece: WizardPiece } | { kind: "load"; key: string; feederPiece?: WizardPiece; tree: WizardTreeNode[] };
-  const normalFeederColumns: NormalFeederColumn[] = [];
+  const segmentColumns = new Map<string, NormalFeederColumn[]>();
   const normalLoadRoots: string[] = [];
   const atsNameSet = new Set(ats.map((item) => item.name));
-  if (spineSource === "normal" && switchgear) {
-    for (const childName of normalTopology[switchgear.name] || []) {
-      if (childName === "End") continue;
-      const directAts = wiredAts.find((item) => item.name === childName);
-      if (directAts) { normalFeederColumns.push({ kind: "ats", ats: directAts }); continue; }
-      if (atsNameSet.has(childName)) continue;
-      const breaker = pieces.find((piece) => piece.type === "breaker" && piece.name === childName);
-      if (!breaker) {
-        const tree = withoutAtsBranches(resolveWizardTree(childName, pieces, normalTopology), ats);
-        if (tree.length) normalFeederColumns.push({ kind: "load", key: `load-${childName}`, tree });
-        continue;
+  if (spineSource === "normal") {
+    normalSegments.forEach((segment) => {
+      const columns: NormalFeederColumn[] = [];
+      segmentColumns.set(segment.key, columns);
+      if (!segment.bus) return;
+      for (const childName of normalTopology[segment.bus.name] || []) {
+        if (childName === "End" || drawnTieNames.has(childName)) continue;
+        const directAts = wiredAts.find((item) => item.name === childName);
+        if (directAts) { columns.push({ kind: "ats", ats: directAts }); continue; }
+        if (atsNameSet.has(childName)) continue;
+        const breaker = pieces.find((piece) => piece.type === "breaker" && piece.name === childName);
+        if (!breaker) {
+          const tree = withoutAtsBranches(resolveWizardTree(childName, pieces, normalTopology), ats);
+          if (tree.length) columns.push({ kind: "load", key: `load-${childName}`, tree });
+          continue;
+        }
+        const destinations = (normalTopology[breaker.name] || []).filter((name) => name !== "End");
+        const fedAts = wiredAts.find((item) => destinations.includes(item.name));
+        if (fedAts) {
+          columns.push({ kind: "ats", ats: fedAts, feederPiece: breaker });
+          normalLoadRoots.push(...destinations.filter((name) => !atsNameSet.has(name)));
+        } else if (!destinations.length) {
+          columns.push({ kind: "spare", feederPiece: breaker });
+        } else {
+          const tree = withoutAtsBranches(destinations.flatMap((name) => resolveWizardTree(name, pieces, normalTopology)), ats);
+          // A feeder whose only path leads to ATS units already drawn elsewhere has nothing left to show.
+          if (tree.length) columns.push({ kind: "load", key: `load-${breaker.name}`, feederPiece: breaker, tree });
+        }
       }
-      const destinations = (normalTopology[breaker.name] || []).filter((name) => name !== "End");
-      const fedAts = wiredAts.find((item) => destinations.includes(item.name));
-      if (fedAts) {
-        normalFeederColumns.push({ kind: "ats", ats: fedAts, feederPiece: breaker });
-        normalLoadRoots.push(...destinations.filter((name) => !atsNameSet.has(name)));
-      } else if (!destinations.length) {
-        normalFeederColumns.push({ kind: "spare", feederPiece: breaker });
-      } else {
-        const tree = withoutAtsBranches(destinations.flatMap((name) => resolveWizardTree(name, pieces, normalTopology)), ats);
-        // A feeder whose only path leads to ATS units already drawn elsewhere has nothing left to show.
-        if (tree.length) normalFeederColumns.push({ kind: "load", key: `load-${breaker.name}`, feederPiece: breaker, tree });
-      }
+    });
+    // Older/non-direct paths that still reach an ATS keep their column — only when that breaker is
+    // actually mounted on one of the main buses. An ATS reached through another container belongs
+    // to that container's downstream branch instead.
+    for (const item of wiredAts) {
+      if ([...segmentColumns.values()].some((columns) => columns.some((column) => column.kind === "ats" && column.ats.id === item.id))) continue;
+      const feederPiece = pieces.find((piece) => piece.type === "breaker" && (normalTopology[piece.name] || []).includes(item.name));
+      const segment = feederPiece && normalSegments.find((candidate) => candidate.bus && (normalTopology[candidate.bus.name] || []).includes(feederPiece.name));
+      if (feederPiece && segment) segmentColumns.get(segment.key)?.push({ kind: "ats", ats: item, feederPiece });
     }
   }
-  // Older/non-direct paths that still reach an ATS keep their column.
-  for (const item of spineSource === "normal" ? wiredAts : []) {
-    if (normalFeederColumns.some((column) => column.kind === "ats" && column.ats.id === item.id)) continue;
-    const feederPiece = pieces.find((piece) => piece.type === "breaker" && (normalTopology[piece.name] || []).includes(item.name));
-    // Only recover a legacy top-level feeder when that breaker is actually mounted on this main bus.
-    // An ATS reached through another container belongs to that container's downstream branch instead.
-    if (!feederPiece || !switchgear || !(normalTopology[switchgear.name] || []).includes(feederPiece.name)) continue;
-    normalFeederColumns.push({ kind: "ats", ats: item, feederPiece });
-  }
-  // Genuine utility-fed loads that bypass every ATS. Never repeat what the spine already draws
-  // (Utility, its incomer breakers, the switchgear) — start below the switchgear, or below the
-  // incomer chain when no switchgear is wired.
+  // Genuine utility-fed loads that bypass every ATS and every main bus. Never repeat what the spine
+  // already draws — start below each bus, or below the incomer chain of a utility with no bus.
   const lastIncomer = utilityIncomers[utilityIncomers.length - 1];
-  const normalOnlyRoots = switchgear && spineSource === "normal"
-    ? normalLoadRoots
-    : lastIncomer ? (normalTopology[lastIncomer.name] || []) : normalSourceLinks.utility ? [normalSourceLinks.utility] : [];
+  const normalOnlyRoots = spineSource === "normal" ? [
+    ...normalLoadRoots,
+    ...normalSegments.filter((segment) => !segment.bus && segment.utility && normalSourceLinks[segment.utility.id]).flatMap((segment) => {
+      const last = segment.incomers[segment.incomers.length - 1];
+      return last ? (normalTopology[last.name] || []) : [normalSourceLinks[segment.utility!.id]];
+    }),
+  ] : [];
   const normalOnlyTree = withoutAtsBranches(normalOnlyRoots.filter((name) => name !== "End").flatMap((name) => resolveWizardTree(name, pieces, normalTopology)), ats);
   // "load" columns are bus feeders that serve non-ATS equipment (e.g. F3 -> XFMR-1). They used to be
   // silently dropped, so a container wired with F1/F2/F3 only showed the feeders that reached an ATS.
@@ -3320,7 +3829,7 @@ function ResultTabBody({
 
   return (
     <OneLineInspectorContext.Provider value={inspectorApi}>
-    <section className="operations-section wizard-section wizard-section-result">
+    <section className={`operations-section wizard-section wizard-section-result${hasConfirmedLiveTelemetry ? "" : " one-line-no-live-data"}`}>
       <div className="wizard-header-bar">
         <img className="wizard-brand-logo" src="/images/cpc-logo.png" alt="CPC" />
         <span className="wizard-header-label">Generated One-Line</span>
@@ -3348,127 +3857,227 @@ function ResultTabBody({
             than the screen — at any browser zoom, any number of ATS, and any diagram zoom level. */}
         <div className="result-spine-viewport">
         <div className="result-spine" style={{ zoom: spineZoom }}>
-          {spineSource === "normal" ? (
-            <div className="normal-spine" role="tabpanel" aria-label="Normal power one-line">
-              <button type="button" className="result-utility-source normal-spine-utility" title="Open Utility" aria-label="Open Utility details" onClick={() => setUtilityOpen(true)}>
-                <span>UTILITY SERVICE</span><small>{utilityWired ? "Available" : "Not connected"}</small><UtilityTowerSymbol />
-              </button>
-              <span className={`normal-spine-line${utilityWired ? " energized" : " disconnected"}`} aria-hidden="true" />
-              {/* Breakers wired between Utility and the switchgear (Utility -> b1 -> ... -> switchgear). */}
-              {utilityWired && utilityIncomers.map((breaker, index) => {
-                const position = configuredBreakerPosition(breaker, isMonitored(breaker.name));
-                const detail: BreakerDetailData = {
-                  key: `normal-incomer-${breaker.name}`,
-                  name: breaker.name,
-                  role: index === 0 ? "Utility Main" : "Normal Incomer",
-                  style: breaker.meta?.style === "draw-out" ? "Draw-Out" : "Fixed-Mount",
-                  derived: false,
-                  position,
-                  emergency: false,
-                  poweredBy: index === 0 ? "Utility Service" : utilityIncomers[index - 1].name,
-                  feeds: utilityIncomers[index + 1]?.name || switchgear?.name || "Main normal bus",
-                  ...breakerNameplate(breaker),
-                };
-                return (
-                  <Fragment key={breaker.name}>
-                    <span className={`sld-breaker-with-tag normal-spine-incomer${isMonitored(breaker.name) ? "" : " one-line-unmonitored-breaker"}`}>
-                      <BreakerHitButton detail={detail}>
-                        <PieceSwitchingSymbol piece={breaker} tone="normal" position={position} />
-                      </BreakerHitButton>
-                      <span className="sld-breaker-tag normal-source">{breaker.name}</span>
+          {spineSource === "normal" ? (() => {
+            // ---- Normal spine: one segment per main bus, ties drawn between adjacent segments ----
+            const renderHead = (segment: NormalSegment) => {
+              if (!segment.utility) return <div className="normal-spine-segment-head normal-spine-segment-head-tie"><span className="normal-spine-tie-fed-note">Fed through tie</span></div>;
+              const utility = segment.utility;
+              const wired = Boolean(normalSourceLinks[utility.id]);
+              // Walk the incomer chain: wires after an open breaker are drawn de-energized.
+              let live = wired;
+              const chain = wired ? segment.incomers.map((piece, index) => {
+                const upstreamLive = live;
+                const fedFrom = index === 0 ? utility.name : segment.incomers[index - 1].name;
+                let symbol: JSX.Element;
+                if (piece.type === "transformer") {
+                  const kva = typeof piece.meta?.kva === "string" && piece.meta.kva ? `${piece.meta.kva} kVA` : "";
+                  symbol = (
+                    <span className="normal-spine-incomer-xfmr">
+                      <button type="button" className="normal-spine-xfmr-box" aria-label={`Open ${piece.name} transformer details`} onClick={() => setScheduleView({ piece, tone: upstreamLive ? "normal" : "deenergized", fedFrom })}>
+                        <TransformerSymbol size={36} />
+                      </button>
+                      <span className="normal-spine-xfmr-tag">{piece.name}{kva && <small>{kva}</small>}</span>
                     </span>
-                    <span className="normal-spine-line energized" aria-hidden="true" />
+                  );
+                } else {
+                  const position = positionOf(piece);
+                  if (position !== "Closed") live = false;
+                  const detail: BreakerDetailData = {
+                    key: `normal-incomer-${piece.name}`,
+                    name: piece.name,
+                    role: String(piece.meta?.role || "") === "Main" || index === segment.incomers.length - 1 ? "Utility Main" : "Normal Incomer",
+                    style: piece.meta?.style === "draw-out" ? "Draw-Out" : "Fixed-Mount",
+                    derived: false,
+                    position,
+                    emergency: false,
+                    poweredBy: fedFrom,
+                    feeds: segment.incomers[index + 1]?.name || segment.bus?.name || "Main normal bus",
+                    ...breakerNameplate(piece),
+                  };
+                  symbol = (
+                    <span className={`sld-breaker-with-tag normal-spine-incomer${isMonitored(piece.name) ? "" : " one-line-unmonitored-breaker"}`}>
+                      <BreakerHitButton detail={detail}>
+                        <PieceSwitchingSymbol piece={piece} tone={upstreamLive ? "normal" : "tie"} position={position} />
+                      </BreakerHitButton>
+                      <span className={`sld-breaker-tag ${upstreamLive ? "normal-source" : "standby"}`}>{piece.name}</span>
+                    </span>
+                  );
+                }
+                return (
+                  <Fragment key={piece.name}>
+                    {symbol}
+                    <span className={`normal-spine-line${live ? " energized" : " disconnected"}`} aria-hidden="true" />
                   </Fragment>
                 );
-              })}
-              <div className="normal-spine-switchgear">
-                <button type="button" className="normal-spine-switchgear-label" onClick={() => switchgear && setContainerDetail({ piece: switchgear, feeds: [utilityIncomers[utilityIncomers.length - 1]?.name || "Utility Service"], feedsLabel: "Normal incomer" })} disabled={!switchgear}>
-                  <strong>MAIN SWITCHGEAR / DISTRIBUTION</strong>
-                  <small>{switchgear?.name || "Normal distribution"}</small>
-                </button>
-                {/* Incomer wire continues inside the enclosure, from its border down to the main bus. */}
-                <span className={`normal-spine-incomer-drop${utilityWired ? " energized" : " disconnected"}`} aria-hidden="true" />
-                <div className={`normal-spine-bus${utilityWired ? " energized" : " disconnected"}`} />
-                <div className="normal-spine-feeders">
-                  {normalFeederColumns.map((column) => {
-                    const item = column.kind === "ats" ? column.ats : null;
-                    const feederPiece = column.feederPiece;
-                    const loadColumn = column.kind === "load" ? column : null;
-                    const columnKey = loadColumn ? loadColumn.key : item?.id || `spare-${feederPiece?.name}`;
-                    const columnStyle = loadColumn ? { width: loadColumnWidth(loadColumn.tree, 118, pieces) } : undefined;
-                    const feederPosition = configuredBreakerPosition(feederPiece, Boolean(feederPiece && isMonitored(feederPiece.name)), utilityWired ? "Closed" : "Open");
-                    const feederDetail: BreakerDetailData | null = feederPiece ? {
-                      key: `normal-feeder-${item?.id || feederPiece.name}`,
-                      name: feederPiece.name,
-                      role: "Normal Feeder",
-                      style: feederPiece.meta?.style === "draw-out" ? "Draw-Out" : "Fixed-Mount",
-                      derived: false,
-                      position: feederPosition,
-                      emergency: false,
-                      poweredBy: switchgear?.name || "Main normal bus",
-                      feeds: item ? `${item.name} normal input` : loadColumn ? loadColumn.tree.map((node) => node.name).join(", ") : "Spare — not wired yet",
-                      ...breakerNameplate(feederPiece),
-                    } : null;
-                    const breakerTone: "normal" | "tie" = utilityWired ? "normal" : "tie";
-                    return (
-                      <div className={`normal-spine-feeder${feederPiece ? "" : " direct"}`} key={columnKey} style={columnStyle}>
-                        <span className="normal-spine-feeder-wire" aria-hidden="true">
-                          {feederPiece ? <>
-                            <span className={`normal-spine-line top${utilityWired ? " energized" : " disconnected"}`} />
-                            <span className={`normal-spine-line bottom${utilityWired ? " energized" : " disconnected"}`} />
-                          </> : <span className={`normal-spine-line continuous${utilityWired ? " energized" : " disconnected"}`} />}
-                        </span>
-                        {feederPiece && feederDetail && (
-                          <span className={`sld-breaker-with-tag normal-spine-breaker${isMonitored(feederPiece.name) ? "" : " one-line-unmonitored-breaker"}`}>
-                            <BreakerHitButton detail={feederDetail}>
-                              <PieceSwitchingSymbol piece={feederPiece} tone={breakerTone} position={feederPosition} />
-                            </BreakerHitButton>
-                            <span className={`sld-breaker-tag ${utilityWired ? "normal-source" : "standby"}`}>{feederPiece.name}</span>
+              }) : null;
+              return (
+                <div className="normal-spine-segment-head">
+                  <button type="button" className="result-utility-source normal-spine-utility" title={`Open ${utility.name}`} aria-label={`Open ${utility.name} details`} onClick={() => setUtilityOpen(segment.key)}>
+                    <span>{utility.name.toUpperCase()}</span><small>{!wired ? "Not connected" : hasLiveNormalPower && energizedSegments.has(segment.key) ? "Available" : "No data"}</small><UtilityTowerSymbol />
+                  </button>
+                  <span className={`normal-spine-line normal-spine-head-line${wired ? " energized" : " disconnected"}`} aria-hidden="true" />
+                  {chain}
+                </div>
+              );
+            };
+            const renderBox = (segment: NormalSegment) => {
+              const on = hasLiveNormalPower && energizedSegments.has(segment.key);
+              const columns = segmentColumns.get(segment.key) || [];
+              const incomerTie = segment.viaTie ? normalTies.find((tie) => tie.to === segment.key || tie.from === segment.key) : undefined;
+              const lastChainPiece = segment.incomers[segment.incomers.length - 1];
+              return (
+                <div className="normal-spine-switchgear">
+                  <button type="button" className="normal-spine-switchgear-label" onClick={() => segment.bus && setContainerDetail({ piece: segment.bus, feeds: [incomerTie?.piece.name || lastChainPiece?.name || segment.utility?.name || "Utility Service"], feedsLabel: incomerTie ? "Fed through tie" : "Normal incomer" })} disabled={!segment.bus}>
+                    <strong>MAIN SWITCHGEAR / DISTRIBUTION</strong>
+                    <small>{segment.bus?.name || "Normal distribution"}</small>
+                  </button>
+                  {/* Incomer wire continues inside the enclosure, from its border down to the main bus. */}
+                  {!segment.viaTie && <span className={`normal-spine-incomer-drop${segment.utility && normalSourceLinks[segment.utility.id] && on ? " energized" : " disconnected"}`} aria-hidden="true" />}
+                  <div className={`normal-spine-bus${on ? " energized" : " disconnected"}`} />
+                  <div className="normal-spine-feeders">
+                    {columns.map((column) => {
+                      const item = column.kind === "ats" ? column.ats : null;
+                      const feederPiece = column.feederPiece;
+                      const loadColumn = column.kind === "load" ? column : null;
+                      const columnKey = loadColumn ? loadColumn.key : item?.id || `spare-${feederPiece?.name}`;
+                      const columnStyle = loadColumn ? { width: loadColumnWidth(loadColumn.tree, 118, pieces) } : undefined;
+                      const feederPosition = configuredBreakerPosition(feederPiece, Boolean(feederPiece && isMonitored(feederPiece.name)), on ? "Closed" : "Open");
+                      const feederDetail: BreakerDetailData | null = feederPiece ? {
+                        key: `normal-feeder-${item?.id || feederPiece.name}`,
+                        name: feederPiece.name,
+                        role: "Normal Feeder",
+                        style: feederPiece.meta?.style === "draw-out" ? "Draw-Out" : "Fixed-Mount",
+                        derived: false,
+                        position: feederPosition,
+                        emergency: false,
+                        poweredBy: segment.bus?.name || "Main normal bus",
+                        feeds: item ? `${item.name} normal input` : loadColumn ? loadColumn.tree.map((node) => node.name).join(", ") : "Spare — not wired yet",
+                        ...breakerNameplate(feederPiece),
+                      } : null;
+                      const breakerTone: "normal" | "tie" = on ? "normal" : "tie";
+                      return (
+                        <div className={`normal-spine-feeder${feederPiece ? "" : " direct"}${item ? " to-ats" : ""}`} key={columnKey} style={columnStyle}>
+                          <span className="normal-spine-feeder-wire" aria-hidden="true">
+                            {feederPiece ? <>
+                              <span className={`normal-spine-line top${on ? " energized" : " disconnected"}`} />
+                              <span className={`normal-spine-line bottom${on ? " energized" : " disconnected"}`} />
+                            </> : <span className={`normal-spine-line continuous${on ? " energized" : " disconnected"}`} />}
                           </span>
-                        )}
+                          {feederPiece && feederDetail && (
+                            <span className={`sld-breaker-with-tag normal-spine-breaker${isMonitored(feederPiece.name) ? "" : " one-line-unmonitored-breaker"}`}>
+                              <BreakerHitButton detail={feederDetail}>
+                                <PieceSwitchingSymbol piece={feederPiece} tone={breakerTone} position={feederPosition} />
+                              </BreakerHitButton>
+                              <span className={`sld-breaker-tag ${on ? "normal-source" : "standby"}`}>{feederPiece.name}</span>
+                            </span>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              );
+            };
+            const renderAtsRow = (segment: NormalSegment) => {
+              const on = energizedSegments.has(segment.key);
+              return (
+                <div className="result-ats-row normal-spine-ats-row">
+                  {(segmentColumns.get(segment.key) || []).map((column) => {
+                    if (column.kind === "spare") {
+                      return <div className={`result-ats-col normal-spine-spare-col${on ? " energized" : " disconnected"}`} key={`spare-${column.feederPiece.name}`}><span className="normal-spine-spare-label">Not wired</span></div>;
+                    }
+                    if (column.kind === "load") {
+                      return (
+                        <div className="result-ats-col result-load-col normal-spine-load-col" key={column.key} style={{ width: loadColumnWidth(column.tree, 118, pieces) }}>
+                          <WizardBranchChildren nodes={column.tree} pieces={pieces} onViewSchedule={(piece, tone, fedFrom) => setScheduleView({ piece, tone, fedFrom })} tone={on ? "normal" : "deenergized"} parentLabel={column.feederPiece?.name || segment.bus?.name || "Bus"} />
+                        </div>
+                      );
+                    }
+                    const item = column.ats;
+                    const data = resolveAtsTelemetry(atsTelemetry, item.id, item.name);
+                    const live = hasLiveTelemetry(data);
+                    const emergency = live && data?.connected_source === "GENERATOR";
+                    const downstream = atsDownstream[item.id];
+                    return (
+                      <div className="result-ats-col" key={item.id}>
+                        <div className={`sld-ats result-ats-node ${!live ? "no-data" : emergency ? "on-emergency" : "on-normal"}`}>
+                          <button type="button" className="sld-switch" aria-label={`Open ${item.name}: ${!live ? "no live data" : emergency ? "connected to emergency" : "connected to normal"}`} onClick={() => setOpenAts(item)}>
+                            <span className={`sld-terminal normal-terminal ${live && !emergency ? "active" : ""}`}>N</span>
+                            <span className={`sld-terminal emergency-terminal ${emergency ? "active" : ""}`}>E</span>
+                            <i className="sld-arm" /><span className="sld-terminal load-terminal" aria-hidden="true" />
+                          </button>
+                          <b>{item.name}</b>
+                          {downstream ? <button type="button" className="sld-load-label" onClick={() => setBranchAts(item)}>{downstream === "End" ? "End of line" : downstream}</button> : <span className="sld-load-label">No downstream</span>}
+                        </div>
                       </div>
                     );
                   })}
                 </div>
-              </div>
-              <div className="result-ats-row normal-spine-ats-row">
-                {normalFeederColumns.map((column) => {
-                  if (column.kind === "spare") {
-                    return <div className={`result-ats-col normal-spine-spare-col${utilityWired ? " energized" : " disconnected"}`} key={`spare-${column.feederPiece.name}`}><span className="normal-spine-spare-label">Not wired</span></div>;
-                  }
-                  if (column.kind === "load") {
+              );
+            };
+            const renderTie = (tie: NormalTie, left: NormalSegment, right: NormalSegment) => {
+              const position = positionOf(tie.piece);
+              const leftOn = energizedSegments.has(left.key);
+              const rightOn = energizedSegments.has(right.key);
+              const detail: BreakerDetailData = {
+                key: `normal-tie-${tie.piece.name}`,
+                name: tie.piece.name,
+                role: "Tie (main-tie-main)",
+                style: tie.piece.meta?.style === "draw-out" ? "Draw-Out" : "Fixed-Mount",
+                derived: false,
+                position,
+                emergency: false,
+                poweredBy: `${left.bus?.name || "Bus"} ↔ ${right.bus?.name || "Bus"}`,
+                feeds: position === "Open" ? "Normally open — closing it feeds both buses from one utility" : `Closed — ${segmentLabel(tie.from)} and ${segmentLabel(tie.to)} tied together`,
+                ...breakerNameplate(tie.piece),
+              };
+              return (
+                <div className="normal-spine-tie">
+                  <span className={`normal-spine-tie-line left${leftOn ? " energized" : " disconnected"}`} aria-hidden="true" />
+                  <span className={`normal-spine-tie-line right${rightOn ? " energized" : " disconnected"}`} aria-hidden="true" />
+                  <span className={`normal-spine-tie-breaker${isMonitored(tie.piece.name) ? "" : " one-line-unmonitored-breaker"}`}>
+                    <BreakerHitButton detail={detail}>
+                      <PieceSwitchingSymbol piece={tie.piece} tone={position === "Closed" && (leftOn || rightOn) ? "normal" : "tie"} position={position} />
+                    </BreakerHitButton>
+                  </span>
+                  <span className="normal-spine-tie-tag"><b>{tie.piece.name}</b><small>{position === "Open" ? "N.O." : "CLOSED"}</small></span>
+                </div>
+              );
+            };
+            const multiBus = normalSegments.length > 1;
+            return (
+            <div className="normal-spine" role="tabpanel" aria-label="Normal power one-line">
+              {paralleledTies.map((tie) => (
+                <p className="normal-spine-warning" role="alert" key={tie.piece.name}>Interlock: {tie.piece.name} is closed while {segmentLabel(tie.from)} and {segmentLabel(tie.to)} are each fed from their own utility — the two utilities are paralleled. A main-tie-main lineup allows only two of the three breakers closed.</p>
+              ))}
+              {multiBus ? (
+                <div className="normal-spine-grid" style={{ gridTemplateColumns: normalSegments.map((segment, index) => index ? `${tieBetween(normalSegments[index - 1], segment) ? 150 : 48}px max-content` : "max-content").join(" ") }}>
+                  {normalSegments.map((segment, index) => {
+                    const column = index * 2 + 1;
+                    const tie = index > 0 ? tieBetween(normalSegments[index - 1], segment) : undefined;
                     return (
-                      <div className="result-ats-col result-load-col normal-spine-load-col" key={column.key} style={{ width: loadColumnWidth(column.tree, 118, pieces) }}>
-                        <WizardBranchChildren nodes={column.tree} pieces={pieces} onViewSchedule={(piece, tone, fedFrom) => setScheduleView({ piece, tone, fedFrom })} tone={utilityWired ? "normal" : "deenergized"} parentLabel={column.feederPiece?.name || switchgear?.name || "Bus"} />
-                      </div>
+                      <Fragment key={segment.key}>
+                        {tie && <div className="normal-spine-grid-tie" style={{ gridColumn: column - 1, gridRow: 2 }}>{renderTie(tie, normalSegments[index - 1], segment)}</div>}
+                        <div className="normal-spine-grid-head" style={{ gridColumn: column, gridRow: 1 }}>{renderHead(segment)}</div>
+                        <div className="normal-spine-grid-box" style={{ gridColumn: column, gridRow: 2 }}>{renderBox(segment)}</div>
+                        <div className="normal-spine-grid-ats" style={{ gridColumn: column, gridRow: 3 }}>{renderAtsRow(segment)}</div>
+                      </Fragment>
                     );
-                  }
-                  const item = column.ats;
-                  const data = resolveAtsTelemetry(atsTelemetry, item.id, item.name);
-                  const emergency = data?.connected_source === "GENERATOR";
-                  const downstream = atsDownstream[item.id];
-                  return (
-                    <div className="result-ats-col" key={item.id}>
-                      <div className={`sld-ats result-ats-node ${emergency ? "on-emergency" : "on-normal"}`}>
-                        <button type="button" className="sld-switch" aria-label={`Open ${item.name}: ${emergency ? "connected to emergency" : "connected to normal"}`} onClick={() => setOpenAts(item)}>
-                          <span className={`sld-terminal normal-terminal ${!emergency ? "active" : ""}`}>N</span>
-                          <span className={`sld-terminal emergency-terminal ${emergency ? "active" : ""}`}>E</span>
-                          <i className="sld-arm" /><span className="sld-terminal load-terminal" aria-hidden="true" />
-                        </button>
-                        <b>{item.name}</b>
-                        {downstream ? <button type="button" className="sld-load-label" onClick={() => setBranchAts(item)}>{downstream === "End" ? "End of line" : downstream}</button> : <span className="sld-load-label">No downstream</span>}
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
+                  })}
+                </div>
+              ) : normalSegments[0] && <>
+                {renderHead(normalSegments[0])}
+                {renderBox(normalSegments[0])}
+                {renderAtsRow(normalSegments[0])}
+              </>}
               {!wiredAts.length && <p className="operations-empty normal-spine-empty">No ATS units wired yet — connect one in the Connections step.</p>}
               {normalOnlyTree.length > 0 && <section className="normal-only-loads" aria-label="Normal-only loads">
                 <div><strong>NORMAL-ONLY LOADS</strong><span>Utility-fed equipment not routed through an ATS</span></div>
-                <WizardBranchChildren nodes={normalOnlyTree} pieces={pieces} onViewSchedule={(piece, tone, fedFrom) => setScheduleView({ piece, tone, fedFrom })} tone="normal" parentLabel={switchgear?.name || lastIncomer?.name || "Utility Service"} />
+                <WizardBranchChildren nodes={normalOnlyTree} pieces={pieces} onViewSchedule={(piece, tone, fedFrom) => setScheduleView({ piece, tone, fedFrom })} tone="normal" parentLabel={normalSegments[0]?.bus?.name || lastIncomer?.name || "Utility Service"} />
               </section>}
             </div>
-          ) : <>
+            );
+          })() : <>
           {/* Only the generator itself and its own output breaker sit above the boundary — the
               draw-out switchgear breaker (52-G#) is physically inside "GEN SWBD", so it stays inside
               the dashed box. A real wire segment runs on both sides of the border (here, and again just
@@ -3485,7 +4094,7 @@ function ResultTabBody({
                 ...breakerNameplate(utilityLeadBreaker),
               };
               return <div className="sld-generator-column result-utility-column" key="utility">
-                <button type="button" className="result-utility-source" title="Open Utility" aria-label="Open Utility details" onClick={() => setUtilityOpen(true)}><span>UTILITY</span><small>Available</small><UtilityTowerSymbol /></button>
+                <button type="button" className="result-utility-source" title="Open Utility" aria-label="Open Utility details" onClick={() => setUtilityOpen(normalSegments[0]?.key || "utility")}><span>UTILITY</span><small>Available</small><UtilityTowerSymbol /></button>
                 <span className="sld-gear-connector normal-source" aria-hidden="true" />
                 {utilityLeadBreaker ? <span className={`sld-breaker-with-tag${isMonitored(utilityLeadBreaker.name) ? "" : " one-line-unmonitored-breaker"}`}>
                   <BreakerHitButton detail={leadDetail}><PieceSwitchingSymbol piece={utilityLeadBreaker} tone="normal" position={leadPosition} /></BreakerHitButton>
@@ -3494,7 +4103,7 @@ function ResultTabBody({
                 <span className="result-crossing-wire normal-source" aria-hidden="true" />
               </div>;
             })()}
-            {wiredGeneratorViews.map(({ generator, data, running, structuralTone, lineClass, breakerTone, leadBreaker, entryBreaker }) => {
+            {wiredGeneratorViews.map(({ generator, data, live, running, sourceVisualClass, lineClass, breakerTone, leadBreaker, entryBreaker }) => {
               const leadKey = `lead-${generator.id}`;
               const leadName = leadBreaker?.name || `${generator.name} Breaker`;
               const leadPosition = configuredBreakerPosition(leadBreaker, Boolean(leadBreaker && isMonitored(leadBreaker.name)), running ? "Closed" : "Open");
@@ -3506,8 +4115,8 @@ function ResultTabBody({
               };
               return (
               <div className="sld-generator-column" key={generator.id}>
-                <button type="button" className={`sld-generator ${structuralTone}`} aria-label={`Open ${generator.name}`} title={`Open ${generator.name}`} onClick={() => setOpenGenerator(generator)}>
-                  <i>G</i><span>{generator.name}</span><small>{data?.status || "Waiting"}</small>
+                <button type="button" className={`sld-generator ${sourceVisualClass}`} aria-label={`Open ${generator.name}`} title={`Open ${generator.name}`} onClick={() => setOpenGenerator(generator)}>
+                  <i>G</i><span>{generator.name}</span><small>{!live ? "NO DATA" : generatorIsRunning(data) ? "RUNNING" : data?.status || "STANDBY"}</small>
                 </button>
                 <span className={`sld-gear-connector ${lineClass}`} aria-hidden="true" />
                 {/* Whatever real breaker piece the generator is actually wired to first — styled to match
@@ -3595,7 +4204,7 @@ function ResultTabBody({
                   })}
                 </div>
               )}
-              {hasWiredSources && <div className={`result-bus ${busToneClass}`} />}
+              {hasWiredSources && <div className={`result-bus ${resultPowerClass}`} />}
               {Boolean(emergencyFeederColumns.length) && (
                 <div className="result-ats-row result-feeder-row">
                   {/* These feeders all drop off the same emergency bus, so — like the bus itself — they
@@ -3608,7 +4217,7 @@ function ResultTabBody({
                         derived: false, position: "Open", emergency: false, poweredBy: switchgear?.name || "Bus", feeds: "No load connected", ...breakerNameplate(feederPiece),
                       };
                       return <div className="result-ats-col result-spare-feeder" key={`spare-${feederPiece.name}`}>
-                        <span className={`result-connector ${busToneClass}`} />
+                        <span className={`result-connector ${resultPowerClass}`} />
                         <span className={`sld-breaker-with-tag${isMonitored(feederPiece.name) ? "" : " one-line-unmonitored-breaker"}`}>
                           <BreakerHitButton detail={spareDetail}>
                             <SpareBreakerGlyph size={38} />
@@ -3624,23 +4233,23 @@ function ResultTabBody({
                       const loadPosition = configuredBreakerPosition(loadFeeder, Boolean(loadFeeder && isMonitored(loadFeeder.name)));
                       const loadDetail: BreakerDetailData | null = loadFeeder ? {
                         key: `feeder-${column.key}`, name: loadFeeder.name, role: "Feeder", style: loadFeeder.meta?.style === "draw-out" ? "Draw-Out" : "Fixed-Mount", derived: false,
-                        position: loadPosition, emergency: !busIsUtilityOnly, poweredBy: switchgear?.name || "Bus", feeds: column.tree.map((node) => node.name).join(", ") || "Load",
+                        position: loadPosition, emergency: busTone === "emergency", poweredBy: switchgear?.name || "Bus", feeds: column.tree.map((node) => node.name).join(", ") || "Load",
                         ...breakerNameplate(loadFeeder),
                       } : null;
                       return (
                       <div className="result-ats-col" key={column.key} style={{ width: loadColumnWidth(column.tree, 104, pieces) }}>
-                        <span className={`result-connector ${busToneClass}`} />
+                        <span className={`result-connector ${resultPowerClass}`} />
                         {loadFeeder && loadDetail ? (
                           <span className={`sld-breaker-with-tag${isMonitored(loadFeeder.name) ? "" : " one-line-unmonitored-breaker"}`}>
                             <BreakerHitButton detail={loadDetail}>
-                              <PieceSwitchingSymbol piece={loadFeeder} tone={busIsUtilityOnly ? "normal" : "emergency"} position={loadPosition} />
+                              <PieceSwitchingSymbol piece={loadFeeder} tone={branchBreakerTone(busTone)} position={loadPosition} />
                             </BreakerHitButton>
-                            <div className={`sld-breaker-tag ${busIsUtilityOnly ? "normal-source" : "emergency-source"}`}>{loadFeeder.name}</div>
+                            <div className={`sld-breaker-tag ${busToneClass}`}>{loadFeeder.name}</div>
                           </span>
                         ) : (
-                          <span className={`result-connector ${busToneClass}`} aria-hidden="true" />
+                          <span className={`result-connector ${resultPowerClass}`} aria-hidden="true" />
                         )}
-                        <span className={`result-connector ${busToneClass}`} />
+                        <span className={`result-connector ${resultPowerClass}`} />
                       </div>
                       );
                     }
@@ -3654,23 +4263,23 @@ function ResultTabBody({
                     const feederPosition = configuredBreakerPosition(feederPiece, Boolean(feederPiece && isMonitored(feederPiece.name)));
                     const feederDetail: BreakerDetailData = {
                       key: feederKey, name: feederName, role: "Feeder", style: feederPiece?.meta?.style === "draw-out" ? "Draw-Out" : "Fixed-Mount", derived: false,
-                      position: feederPosition, emergency: !busIsUtilityOnly, poweredBy: switchgear?.name || "Bus", feeds: item.name,
+                      position: feederPosition, emergency: busTone === "emergency", poweredBy: switchgear?.name || "Bus", feeds: item.name,
                       ...breakerNameplate(feederPiece),
                     };
                     return (
                     <div className="result-ats-col" key={item.id}>
-                      <span className={`result-connector ${busToneClass}`} />
+                      <span className={`result-connector ${resultPowerClass}`} />
                       {feederPiece ? (
                         <span className={`sld-breaker-with-tag${isMonitored(feederPiece.name) ? "" : " one-line-unmonitored-breaker"}`}>
                           <BreakerHitButton detail={feederDetail}>
-                            <PieceSwitchingSymbol piece={feederPiece} tone={busIsUtilityOnly ? "normal" : "emergency"} position={feederPosition} />
+                            <PieceSwitchingSymbol piece={feederPiece} tone={branchBreakerTone(busTone)} position={feederPosition} />
                           </BreakerHitButton>
-                          <div className={`sld-breaker-tag ${busIsUtilityOnly ? "normal-source" : "emergency-source"}`}>{feederName}</div>
+                          <div className={`sld-breaker-tag ${busToneClass}`}>{feederName}</div>
                         </span>
                       ) : (
-                        <span className={`result-connector ${busToneClass}`} aria-hidden="true" />
+                        <span className={`result-connector ${resultPowerClass}`} aria-hidden="true" />
                       )}
-                      <span className={`result-connector ${busToneClass}`} />
+                      <span className={`result-connector ${resultPowerClass}`} />
                     </div>
                     );
                   })}
@@ -3684,21 +4293,22 @@ function ResultTabBody({
               if (column.kind === "load") {
                 return (
                   <div className="result-ats-col result-load-col" key={column.key} style={{ width: loadColumnWidth(column.tree, 104, pieces) }}>
-                    <span className={`result-connector ${busToneClass}`} aria-hidden="true" />
-                    <WizardBranchChildren nodes={column.tree} pieces={pieces} onViewSchedule={(piece, tone, fedFrom) => setScheduleView({ piece, tone, fedFrom })} tone={busIsUtilityOnly ? "normal" : "emergency"} parentLabel={column.feederPiece?.name || switchgear?.name || "Bus"} />
+                    <span className={`result-connector ${resultPowerClass}`} aria-hidden="true" />
+                    <WizardBranchChildren nodes={column.tree} pieces={pieces} onViewSchedule={(piece, tone, fedFrom) => setScheduleView({ piece, tone, fedFrom })} tone={busTone} parentLabel={column.feederPiece?.name || switchgear?.name || "Bus"} />
                   </div>
                 );
               }
               const item = column.ats;
               const data = resolveAtsTelemetry(atsTelemetry, item.id, item.name);
-              const emergency = data?.connected_source === "GENERATOR";
+              const live = hasLiveTelemetry(data);
+              const emergency = live && data?.connected_source === "GENERATOR";
               const downstream = atsDownstream[item.id];
               return (
                 <div className="result-ats-col" key={item.id}>
-                  <span className={`result-connector ${busToneClass}`} aria-hidden="true" />
-                  <div className={`sld-ats result-ats-node ${emergency ? "on-emergency" : "on-normal"}`}>
-                    <button type="button" className="sld-switch" aria-label={`Open ${item.name}: ${emergency ? "connected to emergency" : "connected to normal"}`} onClick={() => setOpenAts(item)}>
-                      <span className={`sld-terminal normal-terminal ${!emergency ? "active" : ""}`}>N</span>
+                  <span className={`result-connector ${resultPowerClass}`} aria-hidden="true" />
+                  <div className={`sld-ats result-ats-node ${!live ? "no-data" : emergency ? "on-emergency" : "on-normal"}`}>
+                    <button type="button" className="sld-switch" aria-label={`Open ${item.name}: ${!live ? "no live data" : emergency ? "connected to emergency" : "connected to normal"}`} onClick={() => setOpenAts(item)}>
+                      <span className={`sld-terminal normal-terminal ${live && !emergency ? "active" : ""}`}>N</span>
                       <span className={`sld-terminal emergency-terminal ${emergency ? "active" : ""}`}>E</span>
                       <i className="sld-arm" />
                       <span className="sld-terminal load-terminal" aria-hidden="true" />
@@ -3729,7 +4339,6 @@ function ResultTabBody({
           atsTelemetry={resolveAtsTelemetry(atsTelemetry, openAts.id, openAts.name)}
           connectedLoads={openAtsConnectedLoads}
           onClose={() => setOpenAts(null)}
-          alwaysShowSourceAvailability
           fedFromLabel={feederLabelForAts(openAts)}
           extraSection={
             <>
@@ -3745,13 +4354,20 @@ function ResultTabBody({
           }
         />
       )}
-      {utilityOpen && <UtilityFaceplate systemName={systemName} leadBreaker={utilityLeadBreaker} entryBreaker={utilityEntryBreaker} switchgearName={switchgear?.name} onClose={() => setUtilityOpen(false)} />}
+      {utilityOpen && (() => {
+        const segment = normalSegments.find((item) => item.key === utilityOpen) || normalSegments[0];
+        const breakers = (segment?.incomers || []).filter((piece) => piece.type === "breaker");
+        const transformer = segment?.incomers.find((piece) => piece.type === "transformer");
+        return <UtilityFaceplate systemName={systemName} utilityName={segment?.utility?.name || "Utility"} leadBreaker={breakers[0]} entryBreaker={breakers.length > 1 ? breakers[breakers.length - 1] : undefined} transformer={transformer} switchgearName={segment?.bus?.name || switchgear?.name} connected={Boolean(segment?.utility && normalSourceLinks[segment.utility.id])} energized={Boolean(segment && energizedSegments.has(segment.key))} onClose={() => setUtilityOpen(null)} />;
+      })()}
       {openGenerator && (
         <EquipmentFaceplate
           systemName={systemName}
           generator={openGenerator}
           nameplate={monitoredAssets.find((asset) => asset.asset_type === "generator" && (asset.id === openGenerator.id || asset.asset_tag === openGenerator.name))}
           generatorTelemetry={resolveGeneratorTelemetry(generatorTelemetry, openGenerator.id, openGenerator.name)}
+          fuelTanks={fuelTanksForGenerator(openGenerator, generatorAssets, fuelTanks)}
+          fuelTankTelemetry={fuelTankTelemetry || []}
           onClose={() => setOpenGenerator(null)}
         />
       )}
@@ -3764,13 +4380,13 @@ function ResultTabBody({
           pieces={pieces}
           monitoredAssets={monitoredAssets}
           atsDownstream={atsDownstream}
-          pieceDownstream={pieceDownstream}
+          pieceDownstream={spineSource === "normal" ? normalTopology : pieceDownstream}
           onClose={() => setBranchAts(null)}
           onViewSchedule={(piece, tone, fedFrom) => setScheduleView({ piece, tone, fedFrom })}
         />
       )}
       {scheduleView && (
-        <ResultPanelScheduleModal piece={scheduleView.piece} emergency={scheduleView.tone === "emergency"} fedFrom={scheduleView.fedFrom} customerLogo={customerLogo} customerName={customerName} existingNames={pieces.map((piece) => piece.name)} onClose={() => setScheduleView(null)} onSave={onUpdatePiece ? (oldName, updated) => { onUpdatePiece(oldName, updated); setScheduleView((current) => current ? { ...current, piece: updated } : current); } : undefined} />
+        <ResultPanelScheduleModal piece={scheduleView.piece} emergency={scheduleView.tone === "emergency"} fedFrom={scheduleView.fedFrom} monitored={isMonitored(scheduleView.piece.name)} customerLogo={customerLogo} customerName={customerName} existingNames={pieces.map((piece) => piece.name)} onClose={() => setScheduleView(null)} onSave={onUpdatePiece ? (oldName, updated) => { onUpdatePiece(oldName, updated); setScheduleView((current) => current ? { ...current, piece: updated } : current); } : undefined} />
       )}
       {showLegend && <ResultLegendModal onClose={() => setShowLegend(false)} />}
       {breakerDetail && <BreakerDetailModal detail={breakerDetail} onClose={() => setBreakerDetail(null)} />}
@@ -3780,6 +4396,7 @@ function ResultTabBody({
           feeds={containerDetail.feeds}
           feedsLabel={containerDetail.feedsLabel}
           poweredBy={containerDetail.poweredBy}
+          monitored={containerDetail.monitored}
           onClose={() => setContainerDetail(null)}
         />
       )}
@@ -3814,6 +4431,8 @@ function SystemOperationsOverviewBody({ systemId, systemName, customerLogo, cust
   const [wizardAtsDownstream, setWizardAtsDownstream] = useState<Record<string, string>>({});
   const [wizardPieceDownstream, setWizardPieceDownstream] = useState<Record<string, string[]>>({});
   const [normalSourceLinks, setNormalSourceLinks] = useState<Record<string, string>>({});
+  // Utility services feeding the Normal one-line (one by default; more for main-tie-main sites).
+  const [normalUtilities, setNormalUtilities] = useState<UtilitySource[]>(DEFAULT_UTILITIES);
   const [normalPieceDownstream, setNormalPieceDownstream] = useState<Record<string, string[]>>({});
   const [activeWizardLine, setActiveWizardLine] = useState<OneLineKind | null>(null);
   // True only once "Finish & Generate" has actually been clicked — the Result tab stays empty until
@@ -3838,6 +4457,7 @@ function SystemOperationsOverviewBody({ systemId, systemName, customerLogo, cust
       if (data.lines) {
         setWizardSourceLinks(data.lines.emergency?.sourceLinks || {});
         setNormalSourceLinks(data.lines.normal?.sourceLinks || {});
+        setNormalUtilities(resolveUtilities(data.lines.normal?.utilities, data.lines.normal?.sourceLinks || {}));
         const rawNormalDownstream = data.lines.normal?.pieceDownstream || {};
         setNormalPieceDownstream(Object.fromEntries(Object.entries(rawNormalDownstream).map(([name, value]) => [name, Array.isArray(value) ? value : [value]])) as Record<string, string[]>);
         setOneLineGenerated(Boolean(data.lines.emergency?.generated));
@@ -3848,6 +4468,7 @@ function SystemOperationsOverviewBody({ systemId, systemName, customerLogo, cust
         const legacySources = data.sourceLinks || {};
         setWizardSourceLinks(Object.fromEntries(Object.entries(legacySources).filter(([id]) => id !== "utility")) as Record<string, string>);
         setNormalSourceLinks(legacySources.utility ? { utility: legacySources.utility } : {});
+        setNormalUtilities(DEFAULT_UTILITIES);
         setNormalPieceDownstream({});
         setOneLineGenerated(Boolean(data.generated));
         setNormalOneLineGenerated(Boolean(data.generated && legacySources.utility));
@@ -3860,6 +4481,7 @@ function SystemOperationsOverviewBody({ systemId, systemName, customerLogo, cust
       setWizardPieceDownstream({});
       setWizardSourceLinks({});
       setNormalSourceLinks({});
+      setNormalUtilities(DEFAULT_UTILITIES);
       setNormalPieceDownstream({});
       setOneLineGenerated(false);
       setNormalOneLineGenerated(false);
@@ -3875,11 +4497,11 @@ function SystemOperationsOverviewBody({ systemId, systemName, customerLogo, cust
     // still save an emptied-out state (e.g. the user cleared everything back out on purpose).
     if (!hasContent && !savedOneLine) return;
     const timeout = setTimeout(() => {
-      saveOneLine.mutate({ systemId, data: { version: 2, pieces: wizardPieces, atsDownstream: wizardAtsDownstream, sharedPieceDownstream: wizardPieceDownstream, lines: { emergency: { sourceLinks: wizardSourceLinks, generated: oneLineGenerated }, normal: { sourceLinks: normalSourceLinks, pieceDownstream: normalPieceDownstream, generated: normalOneLineGenerated } } } });
+      saveOneLine.mutate({ systemId, data: { version: 2, pieces: wizardPieces, atsDownstream: wizardAtsDownstream, sharedPieceDownstream: wizardPieceDownstream, lines: { emergency: { sourceLinks: wizardSourceLinks, generated: oneLineGenerated }, normal: { sourceLinks: normalSourceLinks, utilities: normalUtilities, pieceDownstream: normalPieceDownstream, generated: normalOneLineGenerated } } } });
     }, 800);
     return () => clearTimeout(timeout);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [oneLineHydrated, wizardPieces, wizardSourceLinks, normalSourceLinks, wizardAtsDownstream, wizardPieceDownstream, normalPieceDownstream, oneLineGenerated, normalOneLineGenerated]);
+  }, [oneLineHydrated, wizardPieces, wizardSourceLinks, normalSourceLinks, normalUtilities, wizardAtsDownstream, wizardPieceDownstream, normalPieceDownstream, oneLineGenerated, normalOneLineGenerated]);
 
   // ATS load-side wiring is shared by both source views (see atsLoadSideNodes). Keep the two topology
   // maps identical for those pieces: union them whenever either changes. This also repairs diagrams
@@ -3894,6 +4516,10 @@ function SystemOperationsOverviewBody({ systemId, systemName, customerLogo, cust
     () => shareAtsLoadSide(wizardAtsDownstream, wizardPieceDownstream, normalPieceDownstream),
     [wizardAtsDownstream, wizardPieceDownstream, normalPieceDownstream],
   );
+  const pieceLines = useMemo(() => resolvePieceLines(wizardPieces, {
+    emergency: { sourceLinks: wizardSourceLinks, pieceDownstream: sharedTopology.emergency },
+    normal: { sourceLinks: normalSourceLinks, pieceDownstream: sharedTopology.normal },
+  }, wizardAtsDownstream), [wizardPieces, wizardSourceLinks, normalSourceLinks, sharedTopology, wizardAtsDownstream]);
   // Persist the merge only for users allowed to edit (the auto-save would otherwise be rejected).
   useEffect(() => {
     if (!oneLineHydrated || !canEditOneLine) return;
@@ -3924,13 +4550,63 @@ function SystemOperationsOverviewBody({ systemId, systemName, customerLogo, cust
   }, [monitoredAssets]);
   const activeAlarms = alarmOnly(alarms).filter((alarm) => alarm.status === "active");
   const onEmergency = ats.some((item) => resolveAtsTelemetry(telemetry?.ats, item.id, item.name)?.connected_source === "GENERATOR");
+  const hasLiveEquipmentData = [
+    ...generators.map((generator) => deviceDisplayStatus(generator, resolveGeneratorTelemetry(telemetry?.generators, generator.id, generator.name))),
+    ...ats.map((item) => deviceDisplayStatus(item, resolveAtsTelemetry(telemetry?.ats, item.id, item.name))),
+  ].some((status) => status !== "NO DATA" && status !== "OFFLINE");
+  const mqttOnline = Boolean(telemetry?.storage?.mqtt_connected && hasLiveEquipmentData);
+  // Status priority: Emergency > Alarm > Offline > Test > Normal. Offline only when no live data arrives;
+  // a running generator on its own (ATS still on utility, no fault) is healthy.
+  const conditionIssues: string[] = [];
+  const runningGenerators: string[] = [];
+  let inTest = false;
+  for (const generator of generators) {
+    const data = resolveGeneratorTelemetry(telemetry?.generators, generator.id, generator.name);
+    if (!hasLiveTelemetry(data)) { conditionIssues.push(`${generator.name} not reporting`); continue; }
+    if (generatorHasAlarm(data)) conditionIssues.push(`${generator.name} alarm/fault active`);
+    else if (data?.auto_mode === false) conditionIssues.push(`${generator.name} not in Auto`);
+    if (data?.test_mode || data?.status === "TEST") inTest = true;
+    else if (generatorIsRunning(data)) runningGenerators.push(generator.name);
+  }
+  for (const item of ats) {
+    const data = resolveAtsTelemetry(telemetry?.ats, item.id, item.name);
+    if (!hasLiveTelemetry(data)) { conditionIssues.push(`${item.name} not reporting`); continue; }
+    if (data?.fault_active || data?.status === "FAULT") conditionIssues.push(`${item.name} fault`);
+    else if (data?.utility_available === false) conditionIssues.push(`utility unavailable at ${item.name}`);
+  }
+  const emergencyAts = ats.filter((item) => resolveAtsTelemetry(telemetry?.ats, item.id, item.name)?.connected_source === "GENERATOR").map((item) => item.name);
+  const systemCondition: BannerTone = !hasLiveEquipmentData
+    ? "offline"
+    : onEmergency
+      ? "emergency"
+      : conditionIssues.length || activeAlarms.length
+        ? "alarm"
+        : inTest
+          ? "test"
+          : "normal";
+  const bannerTitle = systemCondition === "emergency"
+    ? "On Emergency Power"
+    : systemCondition === "alarm"
+      ? conditionIssues.length ? "System Needs Attention" : `${activeAlarms.length} Active Alarm${activeAlarms.length === 1 ? "" : "s"}`
+      : systemCondition === "offline"
+        ? "System Offline — Awaiting MQTT Data"
+        : systemCondition === "test"
+          ? "Generator Test In Progress"
+          : "System Online";
+  const bannerSummary = [
+    systemCondition === "offline" ? `${systemName} is not sending live MQTT data.` : "",
+    emergencyAts.length ? `${emergencyAts.join(", ")} connected to the generator.` : "",
+    conditionIssues.length && systemCondition !== "offline" ? `${conditionIssues.join("; ")}.` : "",
+    runningGenerators.length ? `Generator running: ${runningGenerators.join(", ")}.` : "",
+    activeAlarms.length ? `${activeAlarms.length} active alarm${activeAlarms.length === 1 ? "" : "s"} — click to view.` : "No active alarms.",
+  ].filter(Boolean).join(" ");
   const systemEvents: ActivityItem[] = [
     ...eventOnly(alarms).map((event) => ({ id: event.id, severity: event.severity, message: event.message, occurred_at: event.occurred_at })),
     ...storedSystemEvents.map((event) => ({ id: event.id, severity: "info", message: event.message, occurred_at: event.occurred_at })),
     ...generators.flatMap((generator) => {
       const data = resolveGeneratorTelemetry(telemetry?.generators, generator.id, generator.name);
       if (!data) return [];
-      if (data.running || data.status === "RUNNING") return [{ id: `gen-running-${generator.id}`, severity: "critical", message: `${generator.name} running`, occurred_at: data.timestamp }];
+      if (generatorIsRunning(data)) return [{ id: `gen-running-${generator.id}`, severity: "critical", message: `${generator.name} running`, occurred_at: data.timestamp }];
       if (generatorHasAlarm(data)) return [{ id: `gen-alarm-${generator.id}`, severity: "warning", message: `${generator.name} alarm active`, occurred_at: data.timestamp }];
       if (data.auto_mode === false) return [{ id: `gen-auto-${generator.id}`, severity: "warning", message: `${generator.name} not in auto`, occurred_at: data.timestamp }];
       return [];
@@ -3950,11 +4626,14 @@ function SystemOperationsOverviewBody({ systemId, systemName, customerLogo, cust
   const selectedGeneratorTelemetry = selectedGenerator ? resolveGeneratorTelemetry(telemetry?.generators, selectedGenerator.id, selectedGenerator.name) : undefined;
   const fuelTanks = monitoredAssets.filter((asset) => asset.asset_type === "fuel_tank");
   const selectedNameplate = selectedAts
-    ? monitoredAssets.find((asset) => asset.asset_type === "ats" && (asset.id === selectedAts.id || asset.asset_tag === selectedAts.name))
+    ? monitoredAssets.find((asset) => asset.asset_type === "ats" && asset.id === selectedAts.id)
+      || monitoredAssets.find((asset) => asset.asset_type === "ats" && asset.asset_tag === selectedAts.name)
     : selectedGenerator
-      ? monitoredAssets.find((asset) => asset.asset_type === "generator" && (asset.id === selectedGenerator.id || asset.asset_tag === selectedGenerator.name))
+      ? monitoredAssets.find((asset) => asset.asset_type === "generator" && asset.id === selectedGenerator.id)
+        || monitoredAssets.find((asset) => asset.asset_type === "generator" && asset.asset_tag === selectedGenerator.name)
       : undefined;
-  const selectedGeneratorTanks = selectedGenerator ? fuelTanks.filter((tank) => tank.served_generator_ids?.includes(selectedGenerator.id)) : [];
+  const generatorAssets = monitoredAssets.filter((asset) => asset.asset_type === "generator");
+  const selectedGeneratorTanks = fuelTanksForGenerator(selectedGenerator, generatorAssets, fuelTanks);
   const selectedAtsConnectedLoads = useMemo(
     () => connectedLoadNamesForAts(selectedAts, wizardAtsDownstream, sharedTopology.emergency, monitoredAssets),
     [selectedAts, wizardAtsDownstream, sharedTopology, monitoredAssets],
@@ -3988,16 +4667,28 @@ function SystemOperationsOverviewBody({ systemId, systemName, customerLogo, cust
   const atsBanks = ats.length ? [ats.slice(0, leftBankSize), ats.slice(leftBankSize)].filter((bank) => bank.length) : [];
 
   return <div className="operations-overview">
+    <div className="system-level">
+      <StatusBanner
+        tone={systemCondition}
+        title={bannerTitle}
+        summary={bannerSummary}
+        alarms={activeAlarms}
+        onViewAll={() => navigate("/alarms", {
+          state: {
+            ...currentNavState(),
+            returnTo: `/systems/${encodeURIComponent(systemId)}`,
+            returnLabel: systemName,
+            alarmView: "history",
+          },
+        })}
+      />
+    </div>
     <div className="operations-hero">
       <div className="operations-hero-left">
         <span className="operations-hero-kicker">Live system overview</span>
         <h2>{systemName}</h2>
         <p>Utility, generator and transfer-switch status</p>
         <div className="system-status-controls">
-          <span className={`status-pill-lg ${onEmergency ? "pill-emergency" : "pill-normal"}`}>
-            {onEmergency ? <IconAlert size={14} strokeWidth={2.5} /> : <IconCheckCircle size={14} strokeWidth={2.5} />}
-            {onEmergency ? "Emergency" : "Normal operation"}
-          </span>
           {alarmDisable?.can_control && (alarmDisable.disabled
             ? <button type="button" className="alarm-disable-control enable" disabled={enableSystemAlarms.isPending} onClick={() => enableSystemAlarms.mutate()}>Re-enable alarms</button>
             : <button type="button" className="alarm-disable-control" onClick={() => setAlarmDisableOpen(true)}>Disable alarms</button>)}
@@ -4008,20 +4699,18 @@ function SystemOperationsOverviewBody({ systemId, systemName, customerLogo, cust
           <span>Reason: {alarmDisable.reason}</span>
           <span>{alarmDisable.indefinite ? "Until turned back on · reminder emails every 24 hours" : `Ends ${alarmDisable.disabled_until ? new Date(alarmDisable.disabled_until).toLocaleString() : "—"}`}</span>
         </div>}
-        {systemId === "SYS-0006" && (
-          <div style={{ marginTop: 10, fontSize: 10, color: "var(--text-dim)", lineHeight: 1.5 }}>
-            <b style={{ color: telemetry?.storage?.mqtt_connected ? "#22c55e" : "#f59e0b" }}>
-              MQTT STATUS: {telemetry?.storage?.mqtt_connected ? "LIVE" : telemetry ? "RECONNECTING · LAST DATA SHOWN" : "CONNECTING"}
-            </b>
-          </div>
-        )}
+        <div style={{ marginTop: 10, fontSize: 10, color: "var(--text-dim)", lineHeight: 1.5 }}>
+          <b style={{ color: mqttOnline ? "#22c55e" : "#ef4444" }}>
+            MQTT STATUS: {mqttOnline ? "LIVE" : "OFFLINE"}
+          </b>
+        </div>
         <div className="operations-view-tabs">
           <button type="button" className={`view-tab ${view === "details" ? "active" : ""}`} onClick={() => onViewChange("details")}>System Details</button>
           {canEditOneLine && <button type="button" className={`view-tab ${view === "wizard" ? "active" : ""}`} onClick={() => onViewChange("wizard")}>One-Line Wizard</button>}
           <button type="button" className={`view-tab ${view === "result" ? "active" : ""}`} onClick={() => onViewChange("result")}>One-Line</button>
         </div>
       </div>
-      <EventsPanel alarms={activeAlarms} events={systemEvents} />
+      <EventsPanel events={systemEvents} />
     </div>
     {/* Keep the wizard mounted while viewing the generated one-line so its exact working state
         (step, selected source, search, and pending connection) is restored when the user returns. */}
@@ -4029,10 +4718,30 @@ function SystemOperationsOverviewBody({ systemId, systemName, customerLogo, cust
       <OneLineWizardTab
         systemId={systemId} systemName={systemName} ats={ats} generators={generators} monitoredAssets={monitoredAssets}
         lineType={activeWizardLine} onSelectLine={setActiveWizardLine} lineStatus={lineStatus} atsFeedWarnings={atsFeedWarnings}
+        utilities={normalUtilities}
+        addUtility={(name) => setNormalUtilities((current) => {
+          // Ids stay stable once used ("utility", "utility-2", ...) so saved source links never move.
+          let index = current.length + 1;
+          while (current.some((item) => item.id === `utility-${index}`)) index += 1;
+          return [...current, { id: `utility-${index}`, name }];
+        })}
+        updateUtility={(id, name) => setNormalUtilities((current) => current.map((item) => item.id === id ? { ...item, name } : item))}
+        removeUtility={(id) => {
+          if (normalUtilities.length <= 1) return;
+          setNormalUtilities((current) => current.length > 1 ? current.filter((item) => item.id !== id) : current);
+          setNormalSourceLinks((current) => {
+            if (!(id in current)) return current;
+            const next = { ...current };
+            delete next[id];
+            return next;
+          });
+        }}
         // Rebuild resets every connection belonging to that line (sources, equipment-to-equipment and
         // ATS-to-downstream), so the Connections step starts clean. Created equipment and ATS units are kept.
         onRebuildLine={(line) => { if (line === "emergency") { setWizardSourceLinks({}); setWizardPieceDownstream({}); setWizardAtsDownstream({}); setOneLineGenerated(false); } else { setNormalSourceLinks({}); setNormalPieceDownstream({}); setNormalOneLineGenerated(false); } }}
-        pieces={wizardPieces} addPiece={(piece) => setWizardPieces((current) => [...current, piece])}
+        pieces={wizardPieces} pieceLines={pieceLines}
+        // New items are tagged with the one-line they were created in; the tag can be changed in Create Equipment.
+        addPiece={(piece) => setWizardPieces((current) => [...current, activeWizardLine && !explicitPieceLine(piece) ? { ...piece, meta: { ...(piece.meta || {}), oneLine: activeWizardLine } } : piece])}
         removePiece={(name) => {
           setWizardPieces((current) => current.filter((piece) => piece.name !== name));
           setWizardAtsDownstream((current) => Object.fromEntries(Object.entries(current).filter(([, value]) => value !== name)));
@@ -4054,7 +4763,7 @@ function SystemOperationsOverviewBody({ systemId, systemName, customerLogo, cust
           });
         }}
         updatePiece={(oldName, piece) => {
-          setWizardPieces((current) => current.map((existing) => (existing.name === oldName ? piece : existing)));
+          setWizardPieces((current) => current.map((existing) => (existing.name === oldName ? keepPieceLine(existing, piece) : existing)));
           // Renamed — every place that referenced the piece by its old name needs to follow, or the
           // wiring quietly breaks (a source/ATS/piece link pointing at a name nothing matches anymore).
           if (piece.name === oldName) return;
@@ -4113,11 +4822,11 @@ function SystemOperationsOverviewBody({ systemId, systemName, customerLogo, cust
       <section className="operations-section"><div className="panel-save-error" role="alert">The saved one-line could not be loaded. Check the connection and refresh the page.</div></section>
     ) : view === "result" ? (
       <ResultTab
-        systemName={systemName} customerLogo={customerLogo} customerName={customerName} ats={ats} generators={generators} monitoredAssets={monitoredAssets} atsTelemetry={telemetry?.ats} generatorTelemetry={telemetry?.generators}
-        pieces={wizardPieces} emergencySourceLinks={wizardSourceLinks} normalSourceLinks={normalSourceLinks} atsDownstream={wizardAtsDownstream} pieceDownstream={sharedTopology.emergency} normalPieceDownstream={sharedTopology.normal}
+        systemName={systemName} customerLogo={customerLogo} customerName={customerName} ats={ats} generators={generators} monitoredAssets={monitoredAssets} atsTelemetry={telemetry?.ats} generatorTelemetry={telemetry?.generators} fuelTankTelemetry={telemetry?.fuel_tanks}
+        pieces={wizardPieces} emergencySourceLinks={wizardSourceLinks} normalSourceLinks={normalSourceLinks} utilities={normalUtilities} atsDownstream={wizardAtsDownstream} pieceDownstream={sharedTopology.emergency} normalPieceDownstream={sharedTopology.normal}
         generated={oneLineGenerated || normalOneLineGenerated}
         onUpdatePiece={canEditOneLine ? (oldName, piece) => {
-          setWizardPieces((current) => current.map((existing) => existing.name === oldName ? piece : existing));
+          setWizardPieces((current) => current.map((existing) => existing.name === oldName ? keepPieceLine(existing, piece) : existing));
           if (piece.name === oldName) return;
           setWizardSourceLinks((current) => Object.fromEntries(Object.entries(current).map(([id, destination]) => [id, destination === oldName ? piece.name : destination])));
           setNormalSourceLinks((current) => Object.fromEntries(Object.entries(current).map(([id, destination]) => [id, destination === oldName ? piece.name : destination])));
@@ -4157,8 +4866,8 @@ function SystemOperationsOverviewBody({ systemId, systemName, customerLogo, cust
                 {generators.map((generator, index) => {
                   const data = resolveGeneratorTelemetry(telemetry?.generators, generator.id, generator.name);
                   const displayStatus = deviceDisplayStatus(generator, data);
-                  const linkedTank = fuelTanks.find((tank) => tank.served_generator_ids?.includes(generator.id));
-                  const linkedTankTelemetry = linkedTank ? telemetry?.fuel_tanks?.find((item) => item.equipment_id === linkedTank.id) : undefined;
+                  const linkedTank = fuelTanksForGenerator(generator, generatorAssets, fuelTanks)[0];
+                  const linkedTankTelemetry = fuelTankTelemetryFor(linkedTank, telemetry?.fuel_tanks || []);
                   const values = [
                     reading(linkedTankTelemetry?.level_percent, 0, "%"), reading(data?.engine_hours, 1),
                     reading(data?.oil_pressure_psi, 1), reading(data?.coolant_temperature_c, 1, "°C"),
@@ -4180,13 +4889,13 @@ function SystemOperationsOverviewBody({ systemId, systemName, customerLogo, cust
         </section>
         <section className="operations-section ats-section">
           <div className="operations-section-title"><div><span>Power distribution</span><h3>Automatic Transfer Switches</h3></div></div>
-          <div className="ats-overview-grid">{atsBanks.map((bank, bankIndex) => <div className="ats-overview-card" key={bankIndex}><table className="operations-table"><thead><tr><th>Sl.</th><th>ATS name</th><th>Status</th><th>Connected to</th><th>Source available</th><th>Time to re-xfer</th><th>Time to bus</th></tr></thead><tbody>{bank.map((item, index) => { const serial = (bankIndex ? leftBankSize : 0) + index + 1; const data = resolveAtsTelemetry(telemetry?.ats, item.id, item.name) || telemetry?.ats.find((entry) => atsNumber(entry.equipment_id) === String(serial) || atsNumber(entry.equipment_name) === String(serial)); const emergency = data?.connected_source === "GENERATOR" || data?.status === "EMERGENCY"; const displayStatus = deviceDisplayStatus(item, data); const statusClass = displayStatus === "EMERGENCY" || displayStatus === "FAULT" ? "emergency-state ats-status-cell" : displayStatus === "NO DATA" || displayStatus === "OFFLINE" ? "device-communication-state" : "ready"; return <tr className={`equipment-detail-row ${emergency ? "ats-emergency-demo" : ""}`} title={`View details for ${item.name}`} key={item.id} onClick={() => setSelectedEquipment({ type: "ats", id: item.id })}><td className="serial-cell">{String(serial).padStart(2, "0")}</td><td className="device-name-cell">{item.name}</td><td className={statusClass}>{displayStatus}</td><td className={emergency ? "ats-connected-emergency" : data?.connected_source ? "ready" : "device-communication-state"}>{data?.connected_source || "—"}</td><td><div className="source-availability"><span className={data?.utility_available ? "available normal" : "unavailable"}><i />Normal</span><span className={data?.generator_available ? "available emergency" : "unavailable"}><i />Emergency</span></div></td><td>{data?.transfer_time_seconds ?? "—"}</td><td>{data?.time_on_emergency_seconds ?? "—"}</td></tr>; })}</tbody></table></div>)}</div>
+          <div className="ats-overview-grid">{atsBanks.map((bank, bankIndex) => <div className="ats-overview-card" key={bankIndex}><table className="operations-table"><thead><tr><th>Sl.</th><th>ATS name</th><th>Status</th><th>Connected to</th><th>Source available</th><th>Time to re-xfer</th><th>Time to Buss</th></tr></thead><tbody>{bank.map((item, index) => { const serial = (bankIndex ? leftBankSize : 0) + index + 1; const data = resolveAtsTelemetry(telemetry?.ats, item.id, item.name) || telemetry?.ats.find((entry) => atsNumber(entry.equipment_id) === String(serial) || atsNumber(entry.equipment_name) === String(serial)); const emergency = data?.connected_source === "GENERATOR" || data?.status === "EMERGENCY"; const displayStatus = deviceDisplayStatus(item, data); const statusClass = displayStatus === "EMERGENCY" || displayStatus === "FAULT" ? "emergency-state ats-status-cell" : displayStatus === "NO DATA" || displayStatus === "OFFLINE" ? "device-communication-state" : "ready"; return <tr className={`equipment-detail-row ${emergency ? "ats-emergency-demo" : ""}`} title={`View details for ${item.name}`} key={item.id} onClick={() => setSelectedEquipment({ type: "ats", id: item.id })}><td className="serial-cell">{String(serial).padStart(2, "0")}</td><td className="device-name-cell">{item.name}</td><td className={statusClass}>{displayStatus}</td><td className={emergency ? "ats-connected-emergency" : data?.connected_source ? "ready" : "device-communication-state"}>{data?.connected_source || "—"}</td><td><div className="source-availability"><span className={data?.utility_available ? "available normal" : "unavailable"}><i />Normal</span><span className={data?.generator_available ? "available emergency" : "unavailable"}><i />Emergency</span></div></td><td>{atsTimeReading(data?.transfer_time_seconds)}</td><td>{atsTimeReading(data?.time_on_emergency_seconds)}</td></tr>; })}</tbody></table></div>)}</div>
           {!ats.length && <div className="operations-empty">No ATS units registered for this system.</div>}
         </section>
       </>
     )}
     {(selectedAts || selectedGenerator) && <EquipmentFaceplate systemName={systemName} ats={selectedAts} generator={selectedGenerator} nameplate={selectedNameplate} atsTelemetry={selectedAtsTelemetry} generatorTelemetry={selectedGeneratorTelemetry} connectedLoads={selectedAtsConnectedLoads} alarms={alarms || []} reports={reports} fuelTanks={selectedGeneratorTanks} fuelTankTelemetry={telemetry?.fuel_tanks || []} onTankClick={(tank) => { setSelectedFuelTank(tank); setSelectedEquipment(null); }} onClose={() => setSelectedEquipment(null)} />}
-    {selectedFuelTank && <FuelTankFaceplate tank={selectedFuelTank} telemetry={telemetry?.fuel_tanks?.find((item) => item.equipment_id === selectedFuelTank.id)} generators={generators} onClose={() => setSelectedFuelTank(null)} />}
+    {selectedFuelTank && <FuelTankFaceplate tank={selectedFuelTank} telemetry={fuelTankTelemetryFor(selectedFuelTank, telemetry?.fuel_tanks || [])} generators={generators} onClose={() => setSelectedFuelTank(null)} />}
     {testWizardOpen && <TestWizard systemName={systemName} ats={ats} generators={generators} onClose={() => setTestWizardOpen(false)} />}
     {alarmDisableOpen && <Modal title="Disable system alarms" onClose={() => setAlarmDisableOpen(false)}>
       <form onSubmit={(event) => {

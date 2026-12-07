@@ -1,22 +1,29 @@
 import { isOperationalEvent } from "./alarmClassification";
 
-export function getCustomerCardStats(companyId, { sites = [], systems = [], alarms = [], panels = [], generators = [] }) {
+export function getCustomerCardStats(companyId, { sites = [], systems = [], alarms = [] }) {
   const companySites = sites.filter((site) => site.status !== "archived" && site.customer_id === companyId);
   const activeSiteIds = new Set(companySites.map((site) => site.id));
   const companySystems = systems.filter((system) => system.company_id === companyId && activeSiteIds.has(system.site_id));
   const systemIds = new Set(companySystems.map((system) => system.id));
-  const panelIds = new Set(panels.filter((panel) => systemIds.has(panel.system_id)).map((panel) => panel.id));
-  const offlineDevices = companySystems.filter((system) => system.status === "offline").length;
+  const offlineSystems = companySystems.filter((system) => system.status === "offline").length;
+  const onlineSystems = companySystems.length - offlineSystems;
   const activeAlarms = alarms.filter((alarm) => alarm.status === "active" && !isOperationalEvent(alarm) && systemIds.has(alarm.system_id)).length;
-  const generatorCount = generators.filter((generator) => panelIds.has(generator.panel_id)).length;
 
   return [
     { label: "Sites", value: companySites.length, color: "var(--cyan)" },
     { label: "Systems", value: companySystems.length, color: "var(--purple)" },
-    { label: "Offline devices", value: offlineDevices, color: offlineDevices ? "var(--red)" : "var(--green)" },
+    { label: "Offline systems", value: offlineSystems, color: offlineSystems ? "var(--red)" : "var(--green)" },
     { label: "Active alarms", value: activeAlarms, color: activeAlarms ? "var(--red)" : "var(--green)" },
-    { label: "Generators", value: generatorCount, color: "var(--amber)" },
+    { label: "Online systems", value: onlineSystems, color: "var(--green)" },
   ];
+}
+
+export function getCustomerSiteAvailability(companyId, { sites = [], systems = [] }) {
+  const companySites = sites.filter((site) => site.status !== "archived" && site.customer_id === companyId);
+  const onlineSites = companySites.filter((site) =>
+    systems.some((system) => system.site_id === site.id && system.status !== "offline"),
+  ).length;
+  return { onlineSites, offlineSites: companySites.length - onlineSites };
 }
 
 const STATUS_PRIORITY = { normal: 0, online: 0, test: 1, offline: 2, alarm: 3, emergency: 4 };

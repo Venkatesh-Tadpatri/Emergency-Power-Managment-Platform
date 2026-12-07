@@ -7,7 +7,9 @@ import type { ATS, Generator } from "../../types/entities";
 type Scenario = "normal" | "emergency" | "test";
 
 const BRANCH_TAG: Record<string, string> = { "life-safety": "LS", critical: "CR", equipment: "EQ" };
-const SCENARIO_LABEL: Record<Scenario, string> = { normal: "NORMAL", emergency: "EMERGENCY", test: "TEST" };
+const SCENARIO_LABEL: Record<Scenario, string> = { normal: "NORMAL", emergency: "EMERGENCY", test: "TEST" };  
+
+
 
 function Reading({ label }: { label: string; unit?: string }) {
   return <div className="telemetry-reading"><span>{label}</span><b>—</b></div>;

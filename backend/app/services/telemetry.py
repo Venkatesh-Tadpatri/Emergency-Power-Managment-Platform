@@ -61,13 +61,26 @@ def topic_matches_base(topic: str | None, bases: set[str]) -> bool:
     return bool(normalized and any(normalized == base or normalized.startswith(f"{base}/") for base in bases))
 
 
+def device_topic_bases(item: Any) -> set[str]:
+    """Return every configured topic across legacy equipment and monitored assets."""
+    power_topic = getattr(item, "power_mqtt_topic", None) or getattr(item, "power_topic", None)
+    return {
+        topic
+        for topic in (normalize_topic(getattr(item, "mqtt_topic", None)), normalize_topic(power_topic))
+        if topic
+    }
+
+
 def map_payload(topic: str, payload: bytes | str) -> dict[str, float | int]:
     parts = topic.rstrip("/").split("/")
     if len(parts) < 2:
         return {}
     kind = parts[-1].upper()
     device_kind = parts[-2][:1].upper()
-    names = METRIC_MAPPINGS.get((device_kind, kind))
+    # Fuel is a panel-level topic (<PNUMBER>/FUEL), so the segment before FUEL is the panel
+    # number (for example TSTP03), not an F1-style device slot. Device identity is resolved from
+    # the configured monitored-asset topic by find_device() after the payload is decoded.
+    names = METRIC_MAPPINGS.get(("F", "FUEL")) if kind == "FUEL" else METRIC_MAPPINGS.get((device_kind, kind))
     if not names:
         return {}
     raw = (payload.decode("utf-8") if isinstance(payload, bytes) else payload).strip()
@@ -227,8 +240,14 @@ class TelemetryBridge:
         self._sampler_stop.clear()
         self._sampler = threading.Thread(target=self._sample_loop, name="telemetry-sampler", daemon=True)
         self._sampler.start()
+        from app.services.alarm_engine import alarm_engine
+
+        alarm_engine.start(self.alarm_snapshots)
 
     def stop(self) -> None:
+        from app.services.alarm_engine import alarm_engine
+
+        alarm_engine.stop()
         self._sampler_stop.set()
         if self._sampler and self._sampler.is_alive():
             self._sampler.join(timeout=2)
@@ -291,6 +310,7 @@ class TelemetryBridge:
                 "Cached MQTT fields for %s (%s) from %s: %s",
                 device.device_name, device.device_id, message.topic, fields,
             )
+            self._evaluate_alarms(device, merged_fields, received_at)
         except Exception as exc:
             self.last_error = str(exc)
             logger.exception("Unable to ingest MQTT message from %s", message.topic)
@@ -399,6 +419,31 @@ class TelemetryBridge:
             self._write_queue.qsize(),
         )
 
+    @staticmethod
+    def _alarm_ref(device: DeviceMatch):
+        from app.services.alarm_engine import DeviceRef
+
+        return DeviceRef(device.device_type, device.device_id, device.device_name, device.system_id, device.company_id)
+
+    def _evaluate_alarms(self, device: DeviceMatch, fields: dict[str, float | int], received_at: datetime) -> None:
+        """Run the configured alarm rules on a fresh packet; never let a rule error drop telemetry."""
+        try:
+            from app.services.alarm_engine import alarm_engine
+
+            alarm_engine.evaluate(self._alarm_ref(device), dict(fields), received_at)
+        except Exception:
+            logger.exception("Alarm evaluation failed for %s", device.device_id)
+
+    def alarm_snapshots(self):
+        """Latest values of every device, for the alarm engine's periodic delay/communication check."""
+        with self._latest_lock:
+            items = [
+                (self._alarm_ref(device), dict(fields), self._latest_received_at.get(key))
+                for key, (device, _topic, fields) in self._latest.items()
+                if device.system_id and device.company_id
+            ]
+        return self.connected, items
+
     def latest_fields(self, device_ids: set[str]) -> dict[str, dict[str, Any]]:
         """Return an in-process snapshot without blocking the live API on an Influx query."""
         with self._latest_lock:
@@ -468,6 +513,24 @@ class TelemetryBridge:
         logger.info("Activated cached MQTT packet %s for %s", full_topic, device_id)
         return True
 
+    def activate_cached_fuel_topic(self, device_id: str, topic: str | None) -> bool:
+        """Apply a retained <PNUMBER>/FUEL packet immediately after a tank mapping is saved."""
+        full_topic = normalize_topic(topic)
+        with self._latest_lock:
+            cached_packet = self._topic_cache.get(full_topic) if full_topic else None
+        device = find_device(full_topic) if full_topic and cached_packet else None
+        if not device or device.device_type != "fuel_tank" or device.device_id != device_id or not cached_packet:
+            return False
+        fields, received_at = cached_packet
+        key = ("fuel_tank", device_id)
+        with self._latest_lock:
+            self._latest[key] = (device, full_topic, dict(fields))
+            self._latest_received_at[key] = received_at
+            sample = (device, full_topic, dict(fields))
+        self._write_queue.put(sample)
+        logger.info("Activated cached fuel packet %s for %s", full_topic, device_id)
+        return True
+
 
 telemetry_bridge = TelemetryBridge()
 
@@ -479,12 +542,7 @@ def latest_system_snapshot(system, generators, ats_devices, fuel_tanks=None) -> 
         item.id for item in ats_devices if item.mqtt_topic or item.power_mqtt_topic
     ] + [item.id for item in fuel_tanks if item.mqtt_topic]
     result = telemetry_bridge.latest_fields(set(device_ids))
-    allowed_topics = {
-        item.id: {
-            topic for topic in (normalize_topic(item.mqtt_topic), normalize_topic(item.power_mqtt_topic)) if topic
-        }
-        for item in [*generators, *ats_devices, *fuel_tanks]
-    }
+    allowed_topics = {item.id: device_topic_bases(item) for item in [*generators, *ats_devices, *fuel_tanks]}
     missing_device_ids = [device_id for device_id in device_ids if device_id not in result]
     if missing_device_ids and settings.influxdb_token:
         try:
@@ -533,9 +591,19 @@ def latest_system_snapshot(system, generators, ats_devices, fuel_tanks=None) -> 
             "power_factor": fields.get("power_factor"),
         }
         if device_type == "generator":
-            running = bool(status_word & 1)
-            alarm = bool(status_word & (1 << 1))
+            # The controller's running bit is authoritative when present, but some
+            # field integrations report it as zero while their POWER topic is
+            # clearly carrying a load. Do not label an online generator READY in
+            # that case: real kW or phase current is evidence it is running.
             active_kw = fields.get("active_power_kw")
+            phase_currents = (
+                fields.get("current_l1_a"), fields.get("current_l2_a"), fields.get("current_l3_a"),
+            )
+            carrying_load = (
+                isinstance(active_kw, (int, float)) and active_kw > 1
+            ) or any(isinstance(current, (int, float)) and current > 5 for current in phase_currents)
+            running = bool(status_word & 1) or carrying_load
+            alarm = bool(status_word & (1 << 1))
             load_percent = (float(active_kw) / item.rated_kw * 100) if item.rated_kw and active_kw is not None else None
             data.update({
                 "status": "FAULT" if alarm else "RUNNING" if running else "READY" if fields else "WAITING",

@@ -1,18 +1,26 @@
 import { useMemo, useState } from "react";
+import { useLocation, useNavigate } from "react-router-dom";
 
 import { DateInput } from "../../components/common/DateInput";
 import { StatusPill } from "../../components/common/StatusPill";
 import { usePageHeader } from "../../components/layout/HeaderContext";
+import { EquipmentFaceplate } from "../../components/systems/SystemOperationsOverview";
+import { telemetryFor, useTelemetrySnapshot } from "../../hooks/useTelemetry";
 import { useAcknowledgeAlarm, useAlarms } from "../../queries/alarms";
+import { useSeverityDefinitions } from "../../queries/alarmConfig";
 import { useCompanies } from "../../queries/companies";
 import { useResellers } from "../../queries/resellers";
-import { useSites, useSystems } from "../../queries/systems";
+import { useSites, useSystemAts, useSystemGenerators, useSystems } from "../../queries/systems";
 import { alarmOnly, eventOnly, notificationOnly } from "../../utils/alarmClassification";
 
 const formatDateTime = (value) => value ? new Date(value).toLocaleString() : "—";
 
 export function AlarmWorkspace({ title = "Alarms", crumbs = [], resellerId, companyId, siteId }) {
-  const [view, setView] = useState("active");
+  const [selectedDeviceAlarm, setSelectedDeviceAlarm] = useState(null);
+  const location = useLocation();
+  const returnTo = location.state?.returnTo;
+  const returnLabel = location.state?.returnLabel || "previous system";
+  const [view, setView] = useState(location.state?.alarmView || "active");
   const [severity, setSeverity] = useState("");
   const [systemFilter, setSystemFilter] = useState("");
   const [customerFilter, setCustomerFilter] = useState("");
@@ -23,34 +31,61 @@ export function AlarmWorkspace({ title = "Alarms", crumbs = [], resellerId, comp
   const [search, setSearch] = useState("");
   const [ackComments, setAckComments] = useState({});
   const acknowledge = useAcknowledgeAlarm();
+  const navigate = useNavigate();
+  const { data: severityDefs } = useSeverityDefinitions();
+  const severityOption = (value, fallback) => <option value={value} title={severityDefs?.[value]?.definition}>{severityDefs?.[value]?.label || fallback}</option>;
   const { data: alarms, isPending } = useAlarms({ resellerId, companyId }, { enabled: true });
   const { data: systems } = useSystems(companyId);
   const { data: sites } = useSites(companyId);
   const { data: companies } = useCompanies(resellerId);
   const { data: resellers } = useResellers();
+  const selectedSystemId = selectedDeviceAlarm?.system_id;
+  const { data: selectedSystemAts } = useSystemAts(selectedSystemId);
+  const { data: selectedSystemGenerators } = useSystemGenerators(selectedSystemId);
+  const selectedTelemetry = useTelemetrySnapshot(selectedSystemId);
 
   usePageHeader(title, crumbs);
 
-  const scopedSystems = useMemo(() => (systems || []).filter((system) => !siteId || system.site_id === siteId), [systems, siteId]);
+  const activeResellers = useMemo(() => (resellers || []).filter((reseller) => reseller.status !== "archived"), [resellers]);
+  const activeResellerIds = useMemo(() => new Set(activeResellers.map((reseller) => reseller.id)), [activeResellers]);
+  const activeCompanies = useMemo(() => (companies || []).filter((company) => company.status !== "archived" && activeResellerIds.has(company.reseller_id)), [companies, activeResellerIds]);
+  const activeCompanyIds = useMemo(() => new Set(activeCompanies.map((company) => company.id)), [activeCompanies]);
+  // For company-scoped users, use the company id supplied by the route/query directly.
+  // useCompanies(companyId) is intentionally not a company lookup; it expects a reseller id,
+  // so deriving the scope only from activeCompanies would hide every operator alarm.
+  const scopedCompanyIds = useMemo(() => companyId ? new Set([companyId]) : activeCompanyIds, [companyId, activeCompanyIds]);
+  const activeSites = useMemo(() => (sites || []).filter((site) => site.status !== "archived" && scopedCompanyIds.has(site.customer_id)), [sites, scopedCompanyIds]);
+  const activeSiteIds = useMemo(() => new Set(activeSites.map((site) => site.id)), [activeSites]);
+  const activeSystems = useMemo(() => (systems || []).filter((system) => !system.archived && scopedCompanyIds.has(system.company_id) && activeSiteIds.has(system.site_id)), [systems, scopedCompanyIds, activeSiteIds]);
+  const scopedSystems = useMemo(() => activeSystems.filter((system) => !siteId || system.site_id === siteId), [activeSystems, siteId]);
   const filterSystems = useMemo(
     () => scopedSystems.filter((system) => !customerFilter || system.company_id === customerFilter),
     [scopedSystems, customerFilter],
   );
   const filterSites = useMemo(
-    () => (sites || []).filter((site) => site.status !== "archived" && (!customerFilter || site.customer_id === customerFilter)),
-    [sites, customerFilter],
+    () => activeSites.filter((site) => !customerFilter || site.customer_id === customerFilter),
+    [activeSites, customerFilter],
   );
   const scopedSystemIds = useMemo(() => new Set(scopedSystems.map((system) => system.id)), [scopedSystems]);
-  const scopedAlarms = useMemo(() => (alarms || []).filter((alarm) => !siteId || scopedSystemIds.has(alarm.system_id)), [alarms, siteId, scopedSystemIds]);
+  const scopedAlarms = useMemo(() => (alarms || []).filter((alarm) => scopedSystemIds.has(alarm.system_id)), [alarms, scopedSystemIds]);
   const alarmRecords = alarmOnly(scopedAlarms);
   const eventRecords = eventOnly(scopedAlarms);
   const notificationRecords = notificationOnly(scopedAlarms);
   const activeAlarms = alarmRecords.filter((alarm) => alarm.status === "active");
   const historyAlarms = alarmRecords.filter((alarm) => alarm.status === "cleared");
-  const systemsById = new Map((systems || []).map((system) => [system.id, system]));
-  const sitesById = new Map((sites || []).map((site) => [site.id, site]));
-  const companiesById = new Map((companies || []).map((company) => [company.id, company]));
-  const resellersById = new Map((resellers || []).map((reseller) => [reseller.id, reseller]));
+  const systemsById = new Map(activeSystems.map((system) => [system.id, system]));
+  const sitesById = new Map(activeSites.map((site) => [site.id, site]));
+  const companiesById = new Map(activeCompanies.map((company) => [company.id, company]));
+  const resellersById = new Map(activeResellers.map((reseller) => [reseller.id, reseller]));
+  const openAlarmDevice = (alarm) => {
+    if (!alarm.system_id) return;
+    setSelectedDeviceAlarm(alarm);
+  };
+  const selectedDeviceLabel = (selectedDeviceAlarm?.device_label || "").toLowerCase();
+  const selectedAts = (selectedSystemAts || []).find((item) => [item.id, item.name].some((value) => value?.toLowerCase() === selectedDeviceLabel));
+  const selectedGenerator = (selectedSystemGenerators || []).find((item) => [item.id, item.name].some((value) => value?.toLowerCase() === selectedDeviceLabel));
+  const selectedAtsTelemetry = selectedAts ? telemetryFor(selectedTelemetry?.ats, selectedAts.id, selectedAts.name) : undefined;
+  const selectedGeneratorTelemetry = selectedGenerator ? telemetryFor(selectedTelemetry?.generators, selectedGenerator.id, selectedGenerator.name) : undefined;
 
   const rows = (view === "active" ? activeAlarms : view === "history" ? historyAlarms : view === "events" ? eventRecords : notificationRecords).filter((alarm) => {
     const system = systemsById.get(alarm.system_id);
@@ -67,6 +102,11 @@ export function AlarmWorkspace({ title = "Alarms", crumbs = [], resellerId, comp
   });
 
   return <div className="alarm-workspace">
+    {returnTo && <div className="alarm-return-context">
+      <button type="button" className="header-btn" onClick={() => navigate(returnTo)}>
+        ← Back to {returnLabel}
+      </button>
+    </div>}
     <div className="alarm-view-tabs" role="tablist" aria-label="Alarm views">
       <button className={view === "active" ? "active" : ""} onClick={() => setView("active")}>
         Active Alarms <span>{activeAlarms.length}</span>
@@ -86,7 +126,7 @@ export function AlarmWorkspace({ title = "Alarms", crumbs = [], resellerId, comp
       <input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search alarms and events…" aria-label="Search alarm records" />
       {!companyId && <select value={customerFilter} onChange={(event) => { setCustomerFilter(event.target.value); setSiteFilter(""); setSystemFilter(""); }} aria-label="Filter by customer">
         <option value="">All customers</option>
-        {(companies || []).map((company) => <option key={company.id} value={company.id}>{company.name}</option>)}
+        {activeCompanies.map((company) => <option key={company.id} value={company.id}>{company.name}</option>)}
       </select>}
       {!siteId && <select value={siteFilter} onChange={(event) => { setSiteFilter(event.target.value); setSystemFilter(""); }} aria-label="Filter by site">
         <option value="">All sites</option>
@@ -98,9 +138,9 @@ export function AlarmWorkspace({ title = "Alarms", crumbs = [], resellerId, comp
       </select>
       <select value={severity} onChange={(event) => setSeverity(event.target.value)} aria-label="Filter by severity">
         <option value="">All severities</option>
-        <option value="critical">Critical</option>
-        <option value="warning">Warning</option>
-        <option value="info">Info</option>
+        {severityOption("critical", "Critical")}
+        {severityOption("warning", "Warning")}
+        {severityOption("info", "Info")}
       </select>
       <select value={statusFilter} onChange={(event) => setStatusFilter(event.target.value)} aria-label="Filter by status">
         <option value="">All statuses</option><option value="active">Active</option><option value="cleared">Cleared</option>
@@ -108,6 +148,7 @@ export function AlarmWorkspace({ title = "Alarms", crumbs = [], resellerId, comp
       <label className="alarm-date-filter">From <DateInput value={dateFrom} onChange={setDateFrom} max={dateTo || undefined} ariaLabel="From date" /></label>
       <label className="alarm-date-filter">To <DateInput value={dateTo} onChange={setDateTo} min={dateFrom || undefined} ariaLabel="To date" /></label>
       {(search || customerFilter || siteFilter || systemFilter || severity || statusFilter || dateFrom || dateTo) && <button className="header-btn" onClick={() => { setSearch(""); setCustomerFilter(""); setSiteFilter(""); setSystemFilter(""); setSeverity(""); setStatusFilter(""); setDateFrom(""); setDateTo(""); }}>Clear filters</button>}
+      <button type="button" className="header-btn" title="Which points alarm, their severity and delay" onClick={() => navigate(`/alarm-configuration${companyId ? `?company=${companyId}` : ""}`)}>Alarm configuration</button>
     </div>
 
     <div className="card alarm-table-card">
@@ -134,7 +175,7 @@ export function AlarmWorkspace({ title = "Alarms", crumbs = [], resellerId, comp
               {!companyId && <td>{company?.name || "—"}</td>}
               <td>{site?.name || system?.site_name || "—"}</td>
               <td style={{ fontWeight: 600 }}>{system?.name || alarm.system_id}</td>
-              <td>{alarm.device_label || "—"}</td>
+              <td>{alarm.device_label ? <button type="button" className="alarm-device-link" onClick={() => openAlarmDevice(alarm)} aria-label={`Open ${alarm.device_label} equipment`}>{alarm.device_label}</button> : "—"}</td>
               <td>{alarm.message}</td>
               <td><StatusPill status={alarm.severity} /></td>
               {view === "history" ? <>
@@ -146,5 +187,6 @@ export function AlarmWorkspace({ title = "Alarms", crumbs = [], resellerId, comp
         </tbody>
       </table>
     </div>
+    {(selectedAts || selectedGenerator) && <EquipmentFaceplate systemId={selectedSystemId} systemName={systemsById.get(selectedSystemId)?.name || "System"} ats={selectedAts} generator={selectedGenerator} atsTelemetry={selectedAtsTelemetry} generatorTelemetry={selectedGeneratorTelemetry} alarms={alarms || []} onClose={() => setSelectedDeviceAlarm(null)} />}
   </div>;
 }

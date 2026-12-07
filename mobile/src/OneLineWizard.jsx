@@ -15,7 +15,7 @@ const WIZARD_EQUIPMENT_TYPES = [
   { key: "area", label: "Area Served", badge: "Load" },
 ];
 
-const CONTAINER_TYPES = ["Switchgear", "Main Switchboard", "Paralleling Gear", "Distribution Gear"];
+const CONTAINER_TYPES = ["Switchgear", "Main Switchboard", "Paralleling Gear", "Distribution Gear", "Motor Control Panel"];
 const BREAKER_STYLES = [
   { value: "fixed-mount", label: "Fixed-Mount", sub: "Bolted in, no withdrawn state" },
   { value: "draw-out", label: "Draw-Out", sub: "Can be racked out" },

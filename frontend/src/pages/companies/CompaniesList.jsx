@@ -6,8 +6,8 @@ import { usePageHeader } from "../../components/layout/HeaderContext";
 import { useCompanies } from "../../queries/companies";
 import { useAlarms } from "../../queries/alarms";
 import { useResellers } from "../../queries/resellers";
-import { useAllGenerators, useAllPanels, useSites, useSystems } from "../../queries/systems";
-import { getCustomerCardStats, getCustomerLocationSummary, getCustomerWorstStatus } from "../../utils/customerCardStats";
+import { useSites, useSystems } from "../../queries/systems";
+import { getCustomerCardStats, getCustomerLocationSummary, getCustomerSiteAvailability, getCustomerWorstStatus } from "../../utils/customerCardStats";
 import { activeAlarmOnly } from "../../utils/alarmClassification";
 
 export function CompaniesList() {
@@ -17,8 +17,6 @@ export function CompaniesList() {
   const { data: systems } = useSystems();
   const { data: sites } = useSites();
   const { data: alarms } = useAlarms({});
-  const { data: panels } = useAllPanels();
-  const { data: generators } = useAllGenerators();
   const [nameFilter, setNameFilter] = useState("");
   const [resellerFilter, setResellerFilter] = useState("all");
   const [statusFilter, setStatusFilter] = useState("all");
@@ -56,8 +54,11 @@ export function CompaniesList() {
       {(nameFilter || resellerFilter !== "all" || statusFilter !== "all") && <button className="header-btn" onClick={() => { setNameFilter(""); setResellerFilter("all"); setStatusFilter("all"); }}>Clear filters</button>}
     </div>
     <div className="card-grid">{filteredCompanies.map((company) => {
-      const stats = getCustomerCardStats(company.id, { sites, systems, alarms, panels, generators });
-      return <InfoCard key={company.id} title={company.name} subtitle={getCustomerLocationSummary(company, sites || [])} status={getCustomerWorstStatus(company.id, { systems, alarms })} icon={IconBuilding} stats={stats} onClick={() => navigate(`/companies/${company.id}`)} />;
+      const stats = getCustomerCardStats(company.id, { sites, systems, alarms });
+      const { onlineSites, offlineSites } = getCustomerSiteAvailability(company.id, { sites, systems });
+      const siteLabel = (count) => `${count} ${count === 1 ? "site" : "sites"}`;
+      const statusDetail = <><span className="site-count-label">Sites:</span><span className="site-count-online">{siteLabel(onlineSites)} online</span><span className="site-count-divider">/</span><span className="site-count-offline">{siteLabel(offlineSites)} offline</span></>;
+      return <InfoCard key={company.id} title={company.name} subtitle={getCustomerLocationSummary(company, sites || [])} status={getCustomerWorstStatus(company.id, { systems, alarms })} statusDetail={statusDetail} icon={IconBuilding} stats={stats} onClick={() => navigate(`/companies/${company.id}`)} />;
     })}</div>
   </div>;
 }

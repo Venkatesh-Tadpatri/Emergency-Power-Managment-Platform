@@ -178,7 +178,9 @@ export type HistoryPoint = {
   frequency?: number; power_factor?: number; load_percentage?: number;
   fuel_level_percent?: number; coolant_temperature_c?: number; oil_pressure_psi?: number;
   battery_voltage?: number; engine_hours?: number; transfer_time_seconds?: number;
+  time_to_bus_seconds?: number; time_to_bus?: number; time_to_available?: number;
   running?: 0 | 1; fault?: 0 | 1; on_emergency?: 0 | 1; utility_available?: 0 | 1;
+  emergency_available?: 0 | 1; connected_to_normal?: 0 | 1; connected_to_emergency?: 0 | 1;
 };
 
 export type DeviceHistory = {

@@ -1,8 +1,8 @@
 """Central implementation of the PRD Section 6.3 permission matrix.
 
 Role/scope authorization is local-DB-driven (User.role / User.scope_type /
-User.reseller_id / User.company_id / UserAssignedSystem), not Zitadel claims —
-Zitadel only proves identity. Every router calls into these helpers rather than
+User.reseller_id / User.company_id / UserAssignedSystem); the access token only proves
+identity. Every router calls into these helpers rather than
 re-implementing scope checks, so the matrix lives in exactly one place.
 """
 from dataclasses import dataclass
@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session
 from app.auth.dependencies import get_current_user
 from app.database import get_db
 from app.models.system import System
+from app.models.company import Company
 from app.models.user import User, UserAssignedSite, UserAssignedSystem
 
 
@@ -54,7 +55,18 @@ def can_view_reseller(user: User, db: Session, reseller_id: str) -> bool:
     scope = get_scope(user, db)
     if scope.all_access:
         return True
-    return scope.reseller_id == reseller_id
+    if scope.reseller_id == reseller_id:
+        return True
+    # Company-scoped users may view the branding of their parent reseller so the
+    # shared portal shell can display the reseller identity. This is read-only;
+    # reseller branding mutations still require reseller administration access.
+    return bool(
+        scope.company_id
+        and db.query(Company).filter(
+            Company.id == scope.company_id,
+            Company.reseller_id == reseller_id,
+        ).first()
+    )
 
 
 def can_view_company(user: User, db: Session, company_id: str, reseller_id: str) -> bool:

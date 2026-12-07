@@ -10,6 +10,7 @@ import { usePageHeader } from "../../components/layout/HeaderContext";
 import { resolveAtsTelemetry, resolveGeneratorTelemetry, ResultTab, shareAtsLoadSide } from "../../components/systems/SystemOperationsOverview";
 import { useTelemetrySnapshots } from "../../hooks/useTelemetry";
 import { useAlarms } from "../../queries/alarms";
+import { StatusBanner, worstTone } from "../../components/common/StatusBanner";
 import { useCompany } from "../../queries/companies";
 import { useMe } from "../../queries/me";
 import { useMeters } from "../../queries/meters";
@@ -210,26 +211,27 @@ export function SiteSystems() {
       : false;
     const onEmergency = hasLiveTelemetry && assets.ats.some((item) => resolveAtsTelemetry(telemetry?.ats, item.id, item.name)?.connected_source === "GENERATOR");
     const hasMappedEquipment = assets.generators.length + assets.ats.length > 0;
-    const generatorsHealthy = assets.generators.length === 0 || generatorStates.every((state) => state === "Ready");
-    const atsHealthy = assets.ats.length === 0 || (atsStates.every((state) => state === "Normal") && utilityAvailable);
-    const realtimeOnline = hasLiveTelemetry && hasMappedEquipment && generatorsHealthy && atsHealthy && !onEmergency;
+    // A running generator (e.g. exercising or carrying load while the ATS stays on utility) is healthy.
+    const generatorsHealthy = generatorStates.every((state) => state === "Ready" || state === "Running" || state === "Test");
+    const atsHealthy = atsStates.every((state) => state === "Normal" || state === "Transferring" || state === "On Emergency") && (!assets.ats.length || utilityAvailable);
     const inTest = generatorStates.some((state) => state === "Test");
     const activeTestGenerators = assets.generators.filter((item) => {
       const data = resolveGeneratorTelemetry(telemetry?.generators, item.id, item.name);
       return data?.test_mode || data?.status === "TEST";
     });
-    // Operational state is derived only from the current MQTT snapshot. The
-    // persisted system.status value is descriptive and must never create a
-    // false Online state when the broker or mapped devices are unavailable.
-    const effectiveStatus = !hasLiveTelemetry
+    const runningGenerators = assets.generators.filter((item, index) => generatorStates[index] === "Running");
+    // "Online" means the system is communicating. Offline is only used when no live data arrives;
+    // a communicating system is then ranked Emergency > Alarm > Test > Normal.
+    const realtimeOnline = hasLiveTelemetry && hasMappedEquipment;
+    const effectiveStatus = !realtimeOnline
       ? "offline"
       : onEmergency
         ? "emergency"
-        : inTest
-          ? "test"
-          : realtimeOnline
-            ? "normal"
-            : "offline";
+        : !generatorsHealthy || !atsHealthy
+          ? "alarm"
+          : inTest
+            ? "test"
+            : "normal";
     return {
       generatorsReady,
       atsNormal,
@@ -241,6 +243,7 @@ export function SiteSystems() {
       hasLiveTelemetry,
       realtimeOnline,
       activeTestGenerators,
+      runningGenerators,
       effectiveStatus,
     };
   }
@@ -250,11 +253,35 @@ export function SiteSystems() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [siteSystems, panelBySystem, atsByPanel, generatorsByPanel, telemetryBySystem]
   );
-  const attentionSystems = systemCards.filter((card) => !["normal", "online"].includes(card.stats.effectiveStatus));
   const emergencyPowerSystems = systemCards.filter((card) => card.stats.effectiveStatus === "emergency");
   const utilityUnavailableSystems = systemCards.filter((card) => !card.stats.utilityAvailable && card.stats.effectiveStatus !== "emergency");
-  const systemsAwaitingTelemetry = systemCards.filter((card) => !card.stats.hasLiveTelemetry);
-  const allNormal = systemCards.length > 0 && systemCards.every((card) => card.stats.realtimeOnline) && !activeAlarms.length;
+  const alarmSystems = systemCards.filter((card) => card.stats.effectiveStatus === "alarm");
+  const offlineSystems = systemCards.filter((card) => card.stats.effectiveStatus === "offline");
+  const testSystems = systemCards.filter((card) => card.stats.effectiveStatus === "test");
+  const runningGeneratorNames = systemCards.flatMap((card) => card.stats.runningGenerators.map((generator) => generator.name));
+  // Worst status first: Emergency > Alarm > Offline > Test > Normal. Active alarms count as Alarm.
+  const bannerTone = worstTone([...systemCards.map((card) => card.stats.effectiveStatus), ...(activeAlarms.length ? ["alarm"] : [])]);
+  const plural = (count, word) => `${count} ${word}${count === 1 ? "" : "s"}`;
+  const names = (cards) => cards.map((card) => card.system.name).join(", ");
+  const bannerTitle = bannerTone === "emergency"
+    ? `${plural(emergencyPowerSystems.length, "System")} On Emergency Power`
+    : bannerTone === "alarm"
+      ? alarmSystems.length ? `${plural(alarmSystems.length, "System")} Need${alarmSystems.length === 1 ? "s" : ""} Attention` : `${plural(activeAlarms.length, "Active Alarm")}`
+      : bannerTone === "offline"
+        ? `${plural(offlineSystems.length, "System")} Offline — Awaiting MQTT Data`
+        : bannerTone === "test"
+          ? `${plural(testSystems.length, "System")} In Test`
+          : "All Systems Online";
+  const bannerSummary = [
+    emergencyPowerSystems.length ? `${names(emergencyPowerSystems)} running on emergency power.` : "",
+    utilityUnavailableSystems.filter((card) => card.stats.effectiveStatus !== "offline").length ? `${names(utilityUnavailableSystems.filter((card) => card.stats.effectiveStatus !== "offline"))} ${utilityUnavailableSystems.length > 1 ? "have" : "has"} no available utility source.` : "",
+    alarmSystems.length ? `${names(alarmSystems)} reporting an abnormal equipment state.` : "",
+    offlineSystems.length ? `${names(offlineSystems)} ${offlineSystems.length > 1 ? "are" : "is"} not sending live MQTT data.` : "",
+    testSystems.length ? `${names(testSystems)} in test.` : "",
+    runningGeneratorNames.length ? `Generator running: ${runningGeneratorNames.join(", ")}.` : "",
+    activeAlarms.length ? `${plural(activeAlarms.length, "active alarm")} — click to view.` : "No active alarms. No emergency operations.",
+  ].filter(Boolean).join(" ");
+  const systemNameById = new Map(siteSystems.map((system) => [system.id, system.name]));
   const atsCount = siteSystems.reduce((total, system) => total + (panelBySystem.get(system.id) || []).reduce((count, panel) => count + (atsByPanel.get(panel.id) || []).length, 0), 0);
   const generatorCount = siteSystems.reduce((total, system) => total + (panelBySystem.get(system.id) || []).reduce((count, panel) => count + (generatorsByPanel.get(panel.id) || []).length, 0), 0);
   const systemQuery = systemSearch.trim().toLowerCase();
@@ -262,11 +289,6 @@ export function SiteSystems() {
     ? systemCards.filter(({ system, assets }) => [system.name, ...assets.ats.map((item) => item.name), ...assets.generators.map((item) => item.name)]
         .some((value) => value?.toLowerCase().includes(systemQuery)))
     : systemCards;
-  const onlineSystemCount =systemCards.filter((card) => card.stats.realtimeOnline).length;
-  const offlineDeviceCount = systemCards.reduce(
-    (total, card) => total + [...card.stats.generatorStates, ...card.stats.atsStates].filter((state) => state === "Offline").length,
-    0,
-  );
 
   const sldSystem = sldSystemId ? siteSystems.find((system) => system.id === sldSystemId) : null;
   const sldAssets = sldSystemId ? assetsFor(sldSystemId) : null;
@@ -303,40 +325,15 @@ export function SiteSystems() {
         </div>
       </div>
     </div>
-    <div className="reseller-total-strip">
-      <div className="reseller-total-item cyan"><span>Total Systems</span><strong>{siteSystems.length}</strong></div>
-      <div className={`reseller-total-item ${onlineSystemCount === siteSystems.length && siteSystems.length ? "green" : "blue"}`}><span>Online Systems</span><strong>{onlineSystemCount}</strong></div>
-      <div className={`reseller-total-item ${offlineDeviceCount ? "red" : "green"}`}><span>Offline Devices</span><strong>{offlineDeviceCount}</strong></div>
-      <div className="reseller-total-item amber"><span>Events</span><strong>{activeAlarms.length}</strong></div>
-    </div>
     {siteSystems.length > 0 && (
-      <div className={`site-status-banner ${allNormal ? "normal" : "emergency"}`}>
-        {allNormal ? (
-          <>
-            <h2>All Systems Online</h2>
-            <p>No active alarms. No emergency operations.</p>
-          </>
-        ) : (
-          <>
-            <h2>{systemsAwaitingTelemetry.length
-              ? `${systemsAwaitingTelemetry.length} System${systemsAwaitingTelemetry.length > 1 ? "s" : ""} Awaiting MQTT Data`
-              : emergencyPowerSystems.length
-              ? `${emergencyPowerSystems.length} System${emergencyPowerSystems.length > 1 ? "s" : ""} On Emergency Power`
-              : utilityUnavailableSystems.length
-                ? `${utilityUnavailableSystems.length} System${utilityUnavailableSystems.length > 1 ? "s" : ""} With Utility Unavailable`
-                : attentionSystems.length
-                  ? `${attentionSystems.length} System${attentionSystems.length > 1 ? "s" : ""} Need Attention`
-                  : "Active Alarms"}</h2>
-            <p>
-              {systemsAwaitingTelemetry.length ? `${systemsAwaitingTelemetry.map((card) => card.system.name).join(", ")} ${systemsAwaitingTelemetry.length > 1 ? "do" : "does"} not have a current MQTT connection. ` : ""}
-              {emergencyPowerSystems.length ? `${emergencyPowerSystems.map((card) => card.system.name).join(", ")} running on emergency power. ` : ""}
-              {utilityUnavailableSystems.length ? `${utilityUnavailableSystems.map((card) => card.system.name).join(", ")} ${utilityUnavailableSystems.length > 1 ? "have" : "has"} no available utility source. ` : ""}
-              {attentionSystems.filter((card) => !emergencyPowerSystems.includes(card) && !utilityUnavailableSystems.includes(card)).length ? `${attentionSystems.filter((card) => !emergencyPowerSystems.includes(card) && !utilityUnavailableSystems.includes(card)).map((card) => card.system.name).join(", ")} reporting a non-normal state. ` : ""}
-              {activeAlarms.length ? `${activeAlarms.length} active alarm${activeAlarms.length > 1 ? "s" : ""}.` : "No active alarms."}
-            </p>
-          </>
-        )}
-      </div>
+      <StatusBanner
+        tone={bannerTone}
+        title={bannerTitle}
+        summary={bannerSummary}
+        alarms={activeAlarms}
+        systemNames={systemNameById}
+        onViewAll={() => navigate(`/companies/${companyId}/sites/${siteId}/alarms`)}
+      />
     )}
     <div className="section-header"><div><div className="section-title">Active Systems</div><div className="section-sub">{siteSystems.length} active {siteSystems.length === 1 ? "system" : "systems"} at {site?.name}</div></div>{canManage && <button className="header-btn primary" onClick={() => { setSystemSaveError(""); setName(""); setOpen(true); }}>+ New System</button>}</div>
     {siteSystems.length > 0 && <>
@@ -360,9 +357,15 @@ export function SiteSystems() {
           </div>
           <div className="site-system-stats">
             <div className="site-system-stat"><span>Utility</span><b className={stats.utilityAvailable ? "stat-good" : "stat-bad"}>{stats.utilityAvailable ? "Available" : "Unavailable"}</b></div>
-            <div className="site-system-stat" title="Ready = communicating, in Auto, stopped, not testing, no shutdown/fault, and no low fuel or battery condition."><span>Generators</span><b className={stats.generatorsReady === assets.generators.length ? "stat-good" : "stat-bad"}>{stats.generatorSummary}</b></div>
+            <div className="site-system-stat" title="Ready = communicating, in Auto, stopped, not testing, no shutdown/fault, and no low fuel or battery condition."><span>Generators</span><b className={stats.generatorStates.every((state) => state === "Ready" || state === "Running") ? "stat-good" : "stat-bad"}>{stats.generatorSummary}</b></div>
             <div className="site-system-stat" title="Normal = communicating, utility available, connected to utility, no fault, and no transfer in progress."><span>ATS</span><b className={stats.atsNormal === assets.ats.length ? "stat-good" : "stat-bad"}>{stats.atsSummary}</b></div>
           </div>
+          {stats.runningGenerators.length > 0 && (
+            <div className="site-system-test-indicator site-system-running-indicator">
+              <StatusPill status="normal" label="Generator Running" />
+              <span>{stats.runningGenerators.map((generator) => generator.name).join(", ")}</span>
+            </div>
+          )}
           {stats.activeTestGenerators.length > 0 && (
             <div className="site-system-test-indicator">
               <StatusPill status="test" label="Test Active" />
@@ -409,6 +412,7 @@ export function SiteSystems() {
             pieces={savedOneLineData.pieces || []}
             emergencySourceLinks={emergencySourceLinks}
             normalSourceLinks={normalSourceLinks}
+            utilities={savedOneLineData.lines?.normal?.utilities}
             atsDownstream={savedOneLineData.atsDownstream || {}}
             pieceDownstream={savedPieceDownstream}
             normalPieceDownstream={savedNormalPieceDownstream}

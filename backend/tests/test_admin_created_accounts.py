@@ -1,4 +1,4 @@
-"""Admin-created accounts: create → email → First-time login (OTP → password) → sign in → assign access."""
+"""Admin-created accounts: create → preassign access → email → First-time login."""
 
 from types import SimpleNamespace
 
@@ -6,7 +6,8 @@ import pytest
 from fastapi import HTTPException
 
 from app.models.company import Company
-from app.models.user import User
+from app.models.system import System
+from app.models.user import User, UserAssignedSite, UserAssignedSystem
 from app.routers import auth as auth_router
 from app.routers import users as users_router
 from app.schemas.auth import EmailRequest, FirstLoginCompleteRequest, LoginRequest, OtpVerifyRequest
@@ -50,6 +51,26 @@ def test_company_admin_creates_user_pinned_to_their_customer():
     assert result.user.company_id == company.id
     assert result.user.role is None
     assert result.email_sent is False  # SMTP not configured in tests; notice is logged
+
+
+def test_superadmin_can_create_reseller_admin_before_first_login():
+    db, company, root, _admin = setup()
+    created = users_router.create_user(
+        UserCreate(
+            first_name="Reseller",
+            last_name="Admin",
+            email="reseller-admin@example.com",
+            contact_number="+91 9876543210",
+            reseller_id=company.reseller_id,
+            role="reseller_admin",
+        ),
+        db,
+        root,
+    ).user
+    assert created.role == "reseller_admin"
+    assert created.reseller_id == company.reseller_id
+    assert created.company_id is None
+    assert created.account_state == "invited"
 
 
 def test_duplicate_email_is_rejected():
@@ -107,17 +128,65 @@ def test_setup_token_cannot_be_reused():
         auth_router.first_login_complete(FirstLoginCompleteRequest(setup_token=token.setup_token, password="An0ther!Passw0rd"), db)
 
 
-def test_access_is_assigned_only_after_first_login():
+def test_access_can_be_assigned_before_first_login_and_is_preserved():
     db, company, _root, admin = setup()
-    created = users_router.create_user(new_user(), db, admin).user
-    role = UserRoleAssign(role="system_viewer", scope_type="company_wide", company_id=company.id)
+    system = db.query(System).first()
+    created = users_router.create_user(
+        UserCreate(
+            first_name="Priya",
+            last_name="Sharma",
+            email="priya@example.com",
+            contact_number="+91 9876543210",
+            company_id=company.id,
+            role="system_operator",
+            scope_type="assigned",
+            system_ids=[system.id],
+            site_ids=[system.site_id],
+        ),
+        db,
+        admin,
+    ).user
+    assert created.role == "system_operator"
+    assert created.scope_type == "assigned"
+    assert created.assigned_system_ids == [system.id]
+    assert created.assigned_site_ids == [system.site_id]
+    assert created.account_state == "invited"
     with pytest.raises(HTTPException) as early:
-        users_router.assign_role(created.id, role, db, admin)
+        users_router.assign_role(
+            created.id,
+            UserRoleAssign(role="system_viewer", scope_type="company_wide", company_id=company.id),
+            db,
+            admin,
+        )
     assert early.value.status_code == 409
 
     activate(db, "priya@example.com")
-    updated = users_router.assign_role(created.id, role, db, admin)
-    assert updated.role == "system_viewer"
+    activated = db.query(User).filter_by(email="priya@example.com").one()
+    assert activated.role == "system_operator"
+    assert activated.scope_type == "assigned"
+    assert db.query(UserAssignedSystem).filter_by(user_id=activated.id, system_id=system.id).count() == 1
+    assert db.query(UserAssignedSite).filter_by(user_id=activated.id, site_id=system.site_id).count() == 1
+
+
+def test_invalid_preassigned_system_does_not_leave_an_invited_account():
+    db, company, _root, admin = setup()
+    with pytest.raises(HTTPException) as error:
+        users_router.create_user(
+            UserCreate(
+                first_name="Priya",
+                last_name="Sharma",
+                email="priya@example.com",
+                contact_number="+91 9876543210",
+                company_id=company.id,
+                role="system_viewer",
+                scope_type="assigned",
+                system_ids=["not-in-this-customer"],
+            ),
+            db,
+            admin,
+        )
+    assert error.value.status_code == 422
+    assert db.query(User).filter_by(email="priya@example.com").one_or_none() is None
 
 
 def test_unactivated_account_can_be_deleted_but_active_one_cannot():

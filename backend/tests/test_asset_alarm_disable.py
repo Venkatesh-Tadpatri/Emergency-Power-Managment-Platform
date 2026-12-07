@@ -26,6 +26,8 @@ def test_disable_shows_badge_data_and_writes_event_and_note():
 
     assert result["disabled"] is True and result["indefinite"] is False
     assert result["disabled_until"] is not None
+    assert result["disabled_at"].utcoffset() == timedelta(0)
+    assert result["disabled_until"].utcoffset() == timedelta(0)
     listing = list_asset_alarm_disables(system.id, db, users["system_viewer"])
     assert listing["can_control"] is False
     assert [item["record_key"] for item in listing["disables"]] == [KEY]

@@ -2,14 +2,14 @@ import { Modal, Pressable, ScrollView, StyleSheet, Text, View } from "react-nati
 import { CpcLogo } from "./CpcLogo";
 import { useTheme } from "./theme";
 
-const sections = (isSuperAdmin) => [
+const sections = (isSuperAdmin, isResellerAdmin) => [
   { label: "Overview", items: [["home", "Dashboard"], ["systems", "Systems"]] },
-  ...(isSuperAdmin ? [{ label: "Hierarchy", items: [["resellers", "Resellers"], ["customers", "Customers"]] }] : []),
+  ...(isSuperAdmin ? [{ label: "Hierarchy", items: [["resellers", "Resellers"], ["customers", "Customers"]] }] : isResellerAdmin ? [{ label: "Portfolio", items: [["customers", "Active Customers"]] }] : []),
   { label: "Monitoring", items: [["alarms", "All Alarms"], ["analytics", "Analytics"]] },
   { label: "Platform", items: [...(isSuperAdmin ? [["users", "Users"]] : []), ["reports", "Reports"], ["profile", "Settings"]] },
 ];
 
-export function Drawer({ visible, screen, isSuperAdmin, onSelect, onClose }) {
+export function Drawer({ visible, screen, isSuperAdmin, isResellerAdmin, onSelect, onClose }) {
   const { theme, toggleTheme } = useTheme();
   const styles = makeStyles(theme);
   return (
@@ -23,7 +23,7 @@ export function Drawer({ visible, screen, isSuperAdmin, onSelect, onClose }) {
               <Text style={styles.brandTitle}>CPC</Text>
             </View>
           </View>
-          {sections(isSuperAdmin).map((section) => (
+          {sections(isSuperAdmin, isResellerAdmin).map((section) => (
             <View key={section.label} style={styles.section}>
               <Text style={styles.sectionLabel}>{section.label}</Text>
               {section.items.map(([key, label]) => (

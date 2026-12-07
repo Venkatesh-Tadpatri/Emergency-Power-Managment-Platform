@@ -31,7 +31,7 @@ export function ResellersList() {
   if (me?.role === "reseller_admin" && me.reseller_id) return <Navigate to={`/resellers/${me.reseller_id}`} replace />;
   const search = searchInput.trim().toLowerCase();
   const rows = (resellers || []).filter(r => r.status !== "archived" && (!search || r.name.toLowerCase().includes(search)));
-  const rids = new Set(rows.map(r => r.id)), cs = (companies || []).filter(c => rids.has(c.reseller_id)), cids = new Set(cs.map(c => c.id));
+  const rids = new Set(rows.map(r => r.id)), cs = (companies || []).filter(c => c.status !== "archived" && rids.has(c.reseller_id)), cids = new Set(cs.map(c => c.id));
   const siteRows = (sites || []).filter(s => s.status !== "archived" && cids.has(s.customer_id)), activeSiteIds = new Set(siteRows.map(s => s.id));
   const ss = (systems || []).filter(s => cids.has(s.company_id) && activeSiteIds.has(s.site_id));
   const totals = [["Total Resellers", rows.length, "purple"], ["Total Customers", cs.length, "blue"], ["Total Sites", siteRows.length, "amber"], ["Total Systems", ss.length, "cyan"]];
@@ -72,11 +72,13 @@ export function ResellersList() {
   };
   return <div className="companies-directory resellers-directory">
     <div className="reseller-total-strip">{totals.map(([l,v,t]) => <div className={`reseller-total-item ${t}`} key={l}><span>{l}</span><strong>{v}</strong></div>)}</div>
-    {!!me?.permissions.manage_resellers && <div className="section-header reseller-directory-actions"><div/><button className="header-btn primary" onClick={() => edit("new")}>+ New Reseller</button></div>}
-    <div className="directory-filters reseller-search-bar">
-      <input type="search" value={searchInput} onChange={(event) => setSearchInput(event.target.value)} placeholder="Search resellers by name..." aria-label="Search resellers by name" />
+    <div className="reseller-directory-toolbar">
+      <div className="directory-filters reseller-search-bar">
+        <input type="search" value={searchInput} onChange={(event) => setSearchInput(event.target.value)} placeholder="Search resellers by name..." aria-label="Search resellers by name" />
+      </div>
+      {!!me?.permissions.manage_resellers && <button className="header-btn primary" onClick={() => edit("new")}>+ New Reseller</button>}
     </div>
-    <div className="card-grid">{rows.map(r => { const rc=(companies||[]).filter(c=>c.reseller_id===r.id), rst=(sites||[]).filter(s=>s.status!=="archived"&&rc.some(c=>c.id===s.customer_id)), rs=(systems||[]).filter(s=>rst.some(site=>site.id===s.site_id)), off=rs.filter(s=>s.status==="offline").length; return <div className="reseller-card-shell" key={r.id}><InfoCard title={r.name} status={getWorstStatus(rs)} icon={IconResellers} stats={[{label:"Customers",value:rc.length,color:"var(--blue)"},{label:"Sites",value:rst.length,color:"var(--cyan)"},{label:"Total systems",value:rs.length,color:"var(--cyan)"},{label:"Offline devices",value:off,color:off?"var(--red)":"var(--green)"}]} onClick={()=>navigate(`/resellers/${r.id}/companies`)}/>{!!me?.permissions.manage_resellers&&<div className="reseller-card-actions"><button className="header-btn" onClick={e=>edit(r,e)}>Edit</button></div>}</div>; })}</div>
+    <div className="card-grid">{rows.map(r => { const rc=(companies||[]).filter(c=>c.status!=="archived"&&c.reseller_id===r.id), rst=(sites||[]).filter(s=>s.status!=="archived"&&rc.some(c=>c.id===s.customer_id)), rs=(systems||[]).filter(s=>rst.some(site=>site.id===s.site_id)), off=rs.filter(s=>s.status==="offline").length; return <div className="reseller-card-shell" key={r.id}><InfoCard title={r.name} status={getWorstStatus(rs)} icon={IconResellers} stats={[{label:"Customers",value:rc.length,color:"var(--blue)"},{label:"Sites",value:rst.length,color:"var(--cyan)"},{label:"Total systems",value:rs.length,color:"var(--cyan)"},{label:"Offline systems",value:off,color:off?"var(--red)":"var(--green)"}]} onClick={()=>navigate(`/resellers/${r.id}/companies`)}/>{!!me?.permissions.manage_resellers&&<div className="reseller-card-actions"><button className="header-btn" onClick={e=>edit(r,e)}>Edit</button></div>}</div>; })}</div>
     {archiving && <ConfirmDialog title="Archive reseller" message={`Archive "${archiving.name}"? It will be moved to Archived Resellers.`} confirmLabel="Archive" onCancel={()=>setArchiving(null)} onConfirm={()=>{archive.mutate(archiving.id);setArchiving(null);}}/>}
     {editing && <Modal title={editing==="new"?"New Reseller":"Edit Reseller"} className="reseller-form-modal" onClose={()=>setEditing(null)}><form onSubmit={submit} noValidate>
       <div className={`form-row${visibleError("name") ? " has-error" : ""}`}><label>Company Name *</label><input maxLength={120} value={form.name} onChange={e=>setForm({...form,name:e.target.value})} onBlur={touch("name")} aria-invalid={Boolean(visibleError("name"))} autoFocus/>{visibleError("name") && <small className="field-error">{visibleError("name")}</small>}</div>

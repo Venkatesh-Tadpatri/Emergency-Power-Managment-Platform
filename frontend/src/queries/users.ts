@@ -43,6 +43,10 @@ export type CreateUserInput = {
   contact_number: string;
   reseller_id?: string | null;
   company_id?: string | null;
+  role: string;
+  scope_type?: string | null;
+  system_ids?: string[];
+  site_ids?: string[];
 };
 export type CreateUserResult = { user: AppUser; email_sent: boolean; message: string };
 

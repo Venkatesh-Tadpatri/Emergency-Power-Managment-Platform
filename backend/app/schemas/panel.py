@@ -1,4 +1,18 @@
-from pydantic import BaseModel, ConfigDict
+import re
+
+from pydantic import BaseModel, ConfigDict, field_validator
+
+
+def _clean_plc_serial(value: str | None) -> str | None:
+    """PLC serial (MAC address) is optional. Blank -> None; otherwise 12 hex digits, separators removed."""
+    if value is None:
+        return None
+    cleaned = re.sub(r"[\s:-]", "", value).upper()
+    if not cleaned:
+        return None
+    if not re.fullmatch(r"[0-9A-F]{12}", cleaned):
+        raise ValueError("PLC serial must be 12 hex digits (a MAC address), or left blank")
+    return cleaned
 
 
 class PanelBase(BaseModel):
@@ -13,7 +27,10 @@ class PanelBase(BaseModel):
 
 
 class PanelCreate(PanelBase):
-    pass
+    @field_validator("plc_serial")
+    @classmethod
+    def clean_plc_serial(cls, value: str | None) -> str | None:
+        return _clean_plc_serial(value)
 
 
 class PanelUpdate(BaseModel):
@@ -25,6 +42,11 @@ class PanelUpdate(BaseModel):
     location: str | None = None
     slot_count: int | None = None
     sync_status: str | None = None
+
+    @field_validator("plc_serial")
+    @classmethod
+    def clean_plc_serial(cls, value: str | None) -> str | None:
+        return _clean_plc_serial(value)
 
 
 class PanelRead(PanelBase):

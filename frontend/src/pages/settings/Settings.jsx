@@ -167,19 +167,12 @@ export function Settings() {
   if (!me || overview.isPending) return <QueryState loading title="Loading platform settings…" />;
   if (overview.isError) return <QueryState title="Settings unavailable" message="We couldn't load the platform configuration." onRetry={() => { void overview.refetch(); }} />;
 
-  const { warnings, inventory, users, mqtt, influxdb, auth: authCfg, email, logging, network } = overview.data;
+  const { warnings, users, mqtt, influxdb, auth: authCfg, email, logging, network } = overview.data;
   const mqttStatus = !mqtt.enabled ? "offline" : mqtt.connected ? "online" : "emergency";
   const mqttLabel = !mqtt.enabled ? "Disabled" : mqtt.connected ? "Connected" : "Disconnected";
 
   return <div className="settings-page">
-    <div className="settings-toolbar">
-      <div className="reseller-total-strip">
-        <div className="reseller-total-item purple"><span>Resellers</span><strong>{inventory.resellers}</strong></div>
-        <div className="reseller-total-item blue"><span>Customers</span><strong>{inventory.customers}</strong></div>
-        <div className="reseller-total-item amber"><span>Sites</span><strong>{inventory.sites}</strong></div>
-        <div className="reseller-total-item cyan"><span>Systems</span><strong>{inventory.systems}</strong></div>
-        <div className={`reseller-total-item ${inventory.active_alarms ? "red" : "green"}`}><span>Active Alarms</span><strong>{inventory.active_alarms}</strong></div>
-      </div>
+    <div className="settings-toolbar settings-toolbar-end">
       <button type="button" className="header-btn" onClick={() => { void overview.refetch(); }} disabled={overview.isFetching}>
         {overview.isFetching ? "Checking…" : "Re-check status"}
       </button>
@@ -215,7 +208,7 @@ export function Settings() {
         influxdb.error && ["Error", influxdb.error, "bad"],
       ]} />
 
-      <SettingsCard title="Authentication" status={authCfg.local_secret_is_default && authCfg.local_auth_enabled ? "warning" : "online"} statusLabel={authCfg.local_secret_is_default && authCfg.local_auth_enabled ? "Review" : "Secure"} env="LOCAL_AUTH_* / ZITADEL_* / OTP_* / LOGIN_*" rows={[
+      <SettingsCard title="Authentication" status={authCfg.local_secret_is_default && authCfg.local_auth_enabled ? "warning" : "online"} statusLabel={authCfg.local_secret_is_default && authCfg.local_auth_enabled ? "Review" : "Secure"} env="LOCAL_AUTH_* / OTP_* / LOGIN_*" rows={[
         ["Email + OTP sign-in", authCfg.local_auth_enabled ? "Enabled" : "Disabled"],
         ["Signing secret", authCfg.local_secret_is_default ? "Default (change it)" : "Custom", authCfg.local_secret_is_default ? "warn" : null],
         ["Session length", `${Math.round(authCfg.access_token_minutes / 60 * 10) / 10} hours`],
@@ -223,8 +216,6 @@ export function Settings() {
         ["OTP resend cooldown", `${authCfg.otp_resend_cooldown_seconds}s`],
         ["OTP attempts allowed", authCfg.otp_max_attempts],
         ["Login lockout", `${authCfg.login_max_attempts} attempts → ${authCfg.login_lockout_minutes} min`],
-        ["Zitadel SSO client", setOrNot(authCfg.zitadel_client_configured)],
-        ["Trusted issuers", authCfg.zitadel_issuers.join(", ")],
       ]} />
 
       <SettingsCard title="Email & Notifications" status={email.configured ? "online" : "warning"} statusLabel={email.configured ? "Configured" : "Not configured"} env="SMTP_* in backend .env" rows={[

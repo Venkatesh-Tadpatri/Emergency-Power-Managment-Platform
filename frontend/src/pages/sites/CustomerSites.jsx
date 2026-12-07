@@ -51,7 +51,8 @@ export function CustomerSites() {
   // Only count systems that belong to an active (non-archived) site so the totals match the table below.
   const activeSiteIds = new Set(activeSites.map((site) => site.id));
   const activeSystems = (systems || []).filter((system) => activeSiteIds.has(system.site_id));
-  const offlineDevices = activeSystems.filter((system) => system.status === "offline").length;
+  const offlineSystems = activeSystems.filter((system) => system.status === "offline").length;
+  const onlineSystems = activeSystems.length - offlineSystems;
   // Events are abnormal states on systems that are actually reporting; offline is counted separately.
   const events = activeSystems.filter((system) => !["normal", "offline"].includes(system.status)).length;
   const statusFromSystems = (siteSystems) => {
@@ -182,7 +183,8 @@ export function CustomerSites() {
     <div className="reseller-total-strip">
       <div className="reseller-total-item blue"><span>Total Sites</span><strong>{activeSites.length}</strong></div>
       <div className="reseller-total-item cyan"><span>Total Systems</span><strong>{activeSystems.length}</strong></div>
-      <div className={`reseller-total-item ${offlineDevices ? "red" : "green"}`}><span>Offline Devices</span><strong>{offlineDevices}</strong></div>
+      <div className="reseller-total-item green"><span>Online Systems</span><strong>{onlineSystems}</strong></div>
+      <div className={`reseller-total-item ${offlineSystems ? "red" : "green"}`}><span>Offline Systems</span><strong>{offlineSystems}</strong></div>
       <div className="reseller-total-item amber"><span>Events</span><strong>{events}</strong></div>
     </div>
     <div className="directory-toolbar">
@@ -192,15 +194,16 @@ export function CustomerSites() {
     </div>
     <div className="section-header"><div><div className="section-title">Active Sites</div><div className="section-sub">{siteSearch ? <>Showing {visibleSites.length} of {activeSites.length} sites matching “{searchParams.get("search")}” · <button type="button" className="bc-link" style={{ background: "none", border: 0, padding: 0, color: "var(--blue)", cursor: "pointer", font: "inherit" }} onClick={() => setSearchParams({}, { replace: true })}>Clear</button></> : "Select a site to view its systems"}</div></div>{canManage && <button className="header-btn primary" onClick={openNew}>+ New Site</button>}</div>
     <table className="data-table">
-      <thead><tr><th>Sl.</th><th>Site</th><th>Location</th><th>Systems</th><th>Online</th><th>Events</th><th>Status</th><th /></tr></thead>
-      <tbody>{sitesQuery.isPending && <tr><td colSpan={8} className="table-loading-row">Loading sites...</td></tr>}{sitesQuery.isError && <tr><td colSpan={8} className="table-loading-row error">Sites could not be loaded. <button className="header-btn" onClick={() => sitesQuery.refetch()}>Retry</button></td></tr>}{!sitesQuery.isPending && siteSearch && !visibleSites.length && <tr><td colSpan={8} className="table-loading-row">No sites match “{searchParams.get("search")}”.</td></tr>}{visibleSites.map((site, index) => {
+      <thead><tr><th>Sl.</th><th>Site</th><th>Location</th><th>Systems</th><th>Online Systems</th><th>Offline Systems</th><th>Events</th><th>Status</th><th /></tr></thead>
+      <tbody>{sitesQuery.isPending && <tr><td colSpan={9} className="table-loading-row">Loading sites...</td></tr>}{sitesQuery.isError && <tr><td colSpan={9} className="table-loading-row error">Sites could not be loaded. <button className="header-btn" onClick={() => sitesQuery.refetch()}>Retry</button></td></tr>}{!sitesQuery.isPending && siteSearch && !visibleSites.length && <tr><td colSpan={9} className="table-loading-row">No sites match “{searchParams.get("search")}”.</td></tr>}{visibleSites.map((site, index) => {
         const siteSystems = (systems || []).filter((system) => system.site_id === site.id);
         const siteOnline = siteSystems.filter((system) => system.status !== "offline").length;
+        const siteOffline = siteSystems.length - siteOnline;
         const siteEvents = siteSystems.filter((system) => !["normal", "offline"].includes(system.status)).length;
         const siteStatus = statusFromSystems(siteSystems);
         return <tr key={site.id} style={{ cursor: "pointer" }} onClick={() => navigate(`/companies/${companyId}/sites/${site.id}`)}>
           <td className="mono">{String(index + 1).padStart(2, "0")}</td><td style={{ fontWeight: 600 }}><span style={{ display: "inline-flex", verticalAlign: "middle", marginRight: 8, color: "var(--blue)" }}><IconMap size={16} /></span>{site.name}</td>
-          <td>{site.address || "—"}</td><td>{siteSystems.length}</td><td style={{ color: "var(--green)", fontWeight: 600 }}>{siteOnline}</td><td style={{ color: siteEvents ? "var(--red)" : "var(--text-dim)", fontWeight: 600 }}>{siteEvents}</td><td><StatusPill status={siteStatus} /></td>
+          <td>{site.address || "—"}</td><td>{siteSystems.length}</td><td style={{ color: "var(--green)", fontWeight: 600 }}>{siteOnline}</td><td style={{ color: siteOffline ? "var(--red)" : "var(--green)", fontWeight: 600 }}>{siteOffline}</td><td style={{ color: siteEvents ? "var(--red)" : "var(--text-dim)", fontWeight: 600 }}>{siteEvents}</td><td><StatusPill status={siteStatus} /></td>
           <td onClick={(event) => event.stopPropagation()}>{canManage && <span style={{ display: "flex", gap: 6, justifyContent: "flex-end" }}>
             <button className="header-btn" onClick={(event) => openEdit(site, event)}>Edit</button>
           </span>}</td>

@@ -190,7 +190,7 @@ def otp_email(purpose: str, name: str | None, code: str, expiry_minutes: int) ->
     )
 
 
-def send_account_created_email(to: str, name: str | None, invited_by: str | None) -> bool:
+def send_account_created_email(to: str, name: str | None, invited_by: str | None, access_preassigned: bool = False) -> bool:
     by = f" by {invited_by}" if invited_by else ""
     content = EmailContent(
         subject="Your CPC account has been created",
@@ -204,7 +204,9 @@ def send_account_created_email(to: str, name: str | None, invited_by: str | None
         ],
         button=("Activate my account", login_url(to, first_login=True)),
         notes=[
-            "Once you have signed in, your administrator will assign your access.",
+            ("Your role and access are already assigned and will be ready when you first sign in."
+             if access_preassigned else
+             "Your administrator will assign access after you sign in."),
             "If you were not expecting this email, you can safely ignore it.",
         ],
     )
@@ -219,4 +221,15 @@ def alarm_disable_reminder_email(system_name: str, disabled_by: str | None, disa
         details=[("System", system_name), ("Disabled by", disabled_by or "Unknown"), ("Disabled at", disabled_at), ("Reason", reason or "Not given")],
         button=("Open CPC", login_url()),
         notes=["Re-enable alarms from the system overview when it is appropriate. You will receive this reminder every 24 hours until alarms are re-enabled."],
+    )
+
+
+def alarm_raised_email(system_name: str, site_name: str, device: str, severity: str, message: str, occurred_at: str) -> EmailContent:
+    return EmailContent(
+        subject=f"{severity.upper()} alarm: {device or system_name} — {system_name}",
+        greeting_name=None,
+        intro=[f"A {severity} alarm was raised on {system_name}."],
+        details=[("Severity", severity), ("Site", site_name or "—"), ("System", system_name), ("Device", device or "—"), ("Alarm", message), ("Raised at", occurred_at)],
+        button=("Open CPC", login_url()),
+        notes=["Acknowledge the alarm in CPC once it has been reviewed. Alarm rules, severities and delays are set on the Alarm Configuration page."],
     )

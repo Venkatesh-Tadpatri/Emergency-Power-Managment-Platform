@@ -80,6 +80,11 @@ export function DeviceAdministration() {
     return counts;
   }, [generatorsQuery.data, atsQuery.data, assetQueries]); // eslint-disable-line react-hooks/exhaustive-deps
   const siteById = new Map(sites.map((site) => [site.id, site]));
+  const customerCode = companies.find((company) => company.id === companyId)?.customer_code;
+  const panelNumber = (value: string | null | undefined) => {
+    if (!value) return "Pending";
+    return customerCode && /^P\d+$/i.test(value) ? `${customerCode}${value.toUpperCase()}` : value;
+  };
 
   if (meQuery.isPending) return <QueryState loading title="Checking device administration access…" />;
   if (meQuery.data?.role !== "superadmin") return <Navigate to="/" replace />;
@@ -113,14 +118,13 @@ export function DeviceAdministration() {
             </div>
           </header>
           {systemPanels.length ? <div className="device-admin-panel-table-wrap"><table className="data-table device-admin-panel-table">
-            <thead><tr><th>Sl.</th><th>Panel ID</th><th>Panel name</th><th>PLC serial</th><th>Location</th><th>Status</th><th>Configuration</th><th className="device-admin-count-head">Generators</th><th className="device-admin-count-head">ATS</th><th className="device-admin-count-head">Meters</th></tr></thead>
+            <thead><tr><th>Sl.</th><th>Panel ID</th><th>Panel name</th><th>Location</th><th>Status</th><th>Configuration</th><th className="device-admin-count-head">Generators</th><th className="device-admin-count-head">ATS</th><th className="device-admin-count-head">Meters</th></tr></thead>
             <tbody>{systemPanels.map((panel, index) => { const online = panel.connection_status === "online"; return <tr key={panel.id} className="device-admin-panel-row" tabIndex={0}
               onClick={() => navigate(`/systems/${panel.system_id}/device-administration`)}
               onKeyDown={(event) => { if (event.key === "Enter") navigate(`/systems/${panel.system_id}/device-administration`); }}>
               <td className="mono">{String(index + 1).padStart(2, "0")}</td>
-              <td><code className="device-admin-panel-id">{panel.panel_mqtt_id || "Pending"}</code></td>
+              <td><code className="device-admin-panel-id">{panelNumber(panel.panel_mqtt_id)}</code></td>
               <td><strong>{panel.name}</strong></td>
-              <td className="mono">{panel.plc_serial || "Not set"}</td>
               <td>{panel.location || <span className="device-admin-muted">Not set</span>}</td>
               <td><span className={`device-admin-status ${online ? "online" : "offline"}`}><i />{online ? "Online" : (panel.connection_status || "Offline")}</span></td>
               <td><span className={panel.sync_status === "in_sync" ? "sync-ok" : "sync-pending"}>{panel.sync_status === "in_sync" ? "In sync" : "Changes pending"}</span></td>

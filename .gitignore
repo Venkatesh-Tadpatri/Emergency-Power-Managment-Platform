@@ -54,9 +54,6 @@ coverage/
 logs/
 backend/logs/
 
-# Local identity-provider discovery and credentials
-zitadel_*.json
-zitadel_discovery.txt
 
 # IDE and operating-system files
 .vscode/

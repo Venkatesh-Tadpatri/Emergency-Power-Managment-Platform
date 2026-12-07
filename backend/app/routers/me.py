@@ -15,7 +15,6 @@ def get_me(db: Session = Depends(get_db), user: User = Depends(get_current_user)
     return MeRead(
         **{
             "id": user.id,
-            "zitadel_sub": user.zitadel_sub,
             "email": user.email,
             "display_name": user.display_name,
             "role": user.role,

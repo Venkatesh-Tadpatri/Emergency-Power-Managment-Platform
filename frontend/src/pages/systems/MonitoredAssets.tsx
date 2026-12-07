@@ -177,8 +177,8 @@ function AssetDrawerGrid({systemId,panels,asset,legacySelection,initialPlacement
   if(asset?.slot&&asset.panel_id===form.panel_id&&asset.asset_type===form.asset_type&&!options.includes(asset.slot))options.push(asset.slot);
   return options.filter(slot=>!usedSlots.has(slot)||slot===asset?.slot)})();
  const generatorOptions=Array.from(new Map([
-  ...generators.map(generator=>[generator.id,{id:generator.id,name:generator.name,detail:[generator.make,generator.model].filter(Boolean).join(" ")||"Generator"}] as const),
-  ...allAssets.filter(item=>item.asset_type==="generator").map(generator=>[generator.id,{id:generator.id,name:generator.asset_tag,detail:generator.description||"Generator"}] as const),
+  ...generators.map(generator=>[generator.id,{id:generator.id,name:generator.name,detail:`${[generator.make,generator.model].filter(Boolean).join(" ")||"Generator"} · ID ${generator.id}`}] as const),
+  ...allAssets.filter(item=>item.asset_type==="generator").map(generator=>[generator.id,{id:generator.id,name:generator.asset_tag,detail:`${generator.description||"Commissioned generator"} · ID ${generator.id}`}] as const),
  ]).values());
  const breakerRatingError=form.asset_type==="breaker"&&form.rating_amps&&form.trip_amps&&Number(form.trip_amps)>=Number(form.rating_amps)
   ? `Trip rating (${form.trip_amps} A) must be less than frame size (${form.rating_amps} A).`
@@ -272,13 +272,13 @@ function PanelDialog({systemId,panel,onClose}:{systemId:string,panel?:Panel,onCl
  const [f,setF]=useState({name:panel?.name||"",plc_serial:panel?.plc_serial||"",location:panel?.location||""});
  const mutation=panel?update:create;
  const duplicateName=sitePanels.some(existing=>existing.id!==panel?.id&&existing.name.trim().toLowerCase()===f.name.trim().toLowerCase());
- const submit=(e:FormEvent)=>{e.preventDefault();if(duplicateName)return;const data={...f,name:f.name.trim(),system_id:systemId,connection_status:panel?.connection_status||"online",sync_status:"pending"};if(panel)update.mutate({id:panel.id,data},{onSuccess:(saved)=>{onClose();toast.success(`Panel “${saved.name}” updated successfully.`)}});else create.mutate(data,{onSuccess:(saved)=>{onClose();toast.success(`Panel “${saved.name}” created successfully.`)}})};
+ const submit=(e:FormEvent)=>{e.preventDefault();if(duplicateName)return;const data={...f,plc_serial:f.plc_serial.trim()||null,name:f.name.trim(),system_id:systemId,connection_status:panel?.connection_status||"online",sync_status:"pending"};if(panel)update.mutate({id:panel.id,data},{onSuccess:(saved)=>{onClose();toast.success(`Panel “${saved.name}” updated successfully.`)}});else create.mutate(data,{onSuccess:(saved)=>{onClose();toast.success(`Panel “${saved.name}” created successfully.`)}})};
  return <div className="modal-overlay"><form className="modal-box ma-panel-modal" onSubmit={submit}>
   <header className="panel-modal-head"><div><h3>{panel?`Edit Panel ${panel.panel_mqtt_id||""}`:"Add Monitoring Panel"}</h3><p>PNUMBER is assigned automatically across this customer and is never reused. Each panel has {slotRange("generator",limits)}, {slotRange("fuel_tank",limits)}, {slotRange("ats",limits)} and {slotRange("meter",limits)} slots (set under Settings → Panel Device Limits).</p></div><button type="button" aria-label="Close" onClick={onClose}>×</button></header>
   <div className="panel-modal-body">
    <div className="panel-primary-row">
     <label><span>PNUMBER</span><input readOnly value={panel?.panel_mqtt_id||"Assigned automatically on save"}/><small>Customer code + P + next sequence number.</small></label>
-    <label><span>PLC serial (MAC address) <i className="required-star">*</i></span><input required pattern="[0-9A-Fa-f]{12}" minLength={12} maxLength={12} value={f.plc_serial} onChange={e=>setF({...f,plc_serial:e.target.value.replace(/[:-]/g,"").toUpperCase()})} placeholder="00E0627A1B44"/><small>12 hex digits. Colons and dashes are removed.</small></label>
+    <label><span>PLC serial (MAC address) <em className="optional-label">Optional</em></span><input pattern="[0-9A-Fa-f]{12}" title="12 hex digits, e.g. 00E0627A1B44 — or leave blank" maxLength={12} value={f.plc_serial} onChange={e=>setF({...f,plc_serial:e.target.value.replace(/[:-]/g,"").toUpperCase()})} placeholder="00E0627A1B44"/><small>Optional — add it later if not known. 12 hex digits; colons and dashes are removed.</small></label>
    </div>
    <label className={duplicateName?"has-error":""}>Panel name<input required value={f.name} onChange={e=>setF({...f,name:e.target.value})} placeholder="GEN SWBD Monitoring Panel 1"/>{duplicateName&&<small className="field-error" role="alert">Panel name already exists. Please choose another name.</small>}</label>
    <label>Location<input value={f.location} onChange={e=>setF({...f,location:e.target.value})} placeholder="Generator Room"/></label>

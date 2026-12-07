@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 from collections import defaultdict
+from datetime import datetime, timezone
 from typing import Any
 
 from app.config import settings
@@ -20,10 +22,13 @@ logger = logging.getLogger("uvicorn.error")
 # roughly 60-170 buckets: enough resolution for a trend line, small enough to render instantly.
 RANGES: dict[str, tuple[str, str, int]] = {
     "1h": ("-1h", "1m", 60),
+    "4h": ("-4h", "2m", 120),
     "6h": ("-6h", "5m", 300),
     "24h": ("-24h", "15m", 900),
     "7d": ("-7d", "1h", 3600),
     "30d": ("-30d", "6h", 21600),
+    "year": ("-365d", "2d", 172800),
+    "last_year": ("-730d", "4d", 345600),
 }
 
 # InfluxDB field name -> API field name (matches latest_system_snapshot's vocabulary).
@@ -48,6 +53,7 @@ NUMERIC_FIELDS: dict[str, str] = {
     "battery_voltage": "battery_voltage",
     "engine_hours": "engine_hours",
     "time_to_transfer_seconds": "transfer_time_seconds",
+    "time_to_bus_seconds": "time_to_bus_seconds",
 }
 
 
@@ -68,15 +74,37 @@ def _query(flux: str) -> list[Any]:
         return client.query_api().query(flux, org=settings.influxdb_org)
 
 
-def device_history(devices: list[dict[str, Any]], range_key: str) -> dict[str, Any]:
+def device_history(
+    devices: list[dict[str, Any]],
+    range_key: str,
+    start_at: datetime | None = None,
+    end_at: datetime | None = None,
+) -> dict[str, Any]:
     """Return bucketed history for ``devices``.
 
     Each device dict carries ``id``, ``type`` ("generator" | "ats"), ``name``, ``system_id`` and
     ``rated_kw`` (generators only, used to derive load %).
     """
-    if range_key not in RANGES:
+    if range_key != "custom" and range_key not in RANGES:
         raise ValueError(f"range must be one of {', '.join(RANGES)}")
-    start, window, window_seconds = RANGES[range_key]
+    if start_at is not None and end_at is not None:
+        if start_at.tzinfo is None:
+            start_at = start_at.replace(tzinfo=timezone.utc)
+        if end_at.tzinfo is None:
+            end_at = end_at.replace(tzinfo=timezone.utc)
+        seconds = max(1, int((end_at - start_at).total_seconds()))
+        # About 180 numeric samples keeps both one-hour and two-year charts readable.
+        window_seconds = max(1, math.ceil(seconds / 180))
+        window = f"{window_seconds}s"
+        # Flux's range() needs time values, not strings: convert explicit UTC RFC3339 text with time().
+        def flux_time(value: datetime) -> str:
+            text = value.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+            return f"time(v: {json.dumps(text)})"
+
+        range_clause = f"range(start: {flux_time(start_at)}, stop: {flux_time(end_at)})"
+    else:
+        start, window, window_seconds = RANGES[range_key]
+        range_clause = f"range(start: {start})"
     result: dict[str, Any] = {"range": range_key, "window_seconds": window_seconds, "devices": []}
     if not devices:
         return result
@@ -86,7 +114,7 @@ def device_history(devices: list[dict[str, Any]], range_key: str) -> dict[str, A
     device_ids = [device["id"] for device in devices]
     system_ids = sorted({device["system_id"] for device in devices})
     base = f'''from(bucket: {json.dumps(settings.influxdb_bucket)})
-  |> range(start: {start})
+  |> {range_clause}
   |> filter(fn: (r) => r._measurement == "device_telemetry")
   |> filter(fn: (r) => {_flux_any("system_id", system_ids)})
   |> filter(fn: (r) => {_flux_any("device_id", device_ids)})'''
@@ -138,8 +166,16 @@ def device_history(devices: list[dict[str, Any]], range_key: str) -> dict[str, A
                     point["running"] = 1 if word & 1 else 0
                     point["fault"] = 1 if word & (1 << 1) else 0
             elif word is not None:
-                point["on_emergency"] = 1 if word & (1 << 3) else 0
                 point["utility_available"] = 1 if word & 1 else 0
+                point["connected_to_normal"] = 1 if word & (1 << 1) else 0
+                point["emergency_available"] = 1 if word & (1 << 2) else 0
+                point["connected_to_emergency"] = 1 if word & (1 << 3) else 0
+                point["on_emergency"] = point["connected_to_emergency"]
+            if device["type"] == "ats":
+                if "time_to_bus_seconds" in point:
+                    point["time_to_bus"] = point["time_to_bus_seconds"]
+                if "transfer_time_seconds" in point:
+                    point["time_to_available"] = point["transfer_time_seconds"]
             points.append(point)
         result["devices"].append({
             "equipment_id": device["id"],

@@ -121,12 +121,16 @@ def login(data: LoginRequest, request: Request, db: Session = Depends(get_db)):
     if len(recent) >= settings.login_max_attempts * 3:
         raise HTTPException(429, "Too many login attempts. Please try again later.")
     user = db.query(User).filter(User.email == normalize_email(data.email)).one_or_none()
+    if not user:
+        # Still counted toward the per-IP limit so this cannot be used to probe addresses at speed.
+        _ip_attempts[ip].append(now())
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "No account found for this email address.")
     if user and user.locked_until and user.locked_until.replace(tzinfo=None) > now():
         raise HTTPException(423, "Account temporarily locked. Please try again later.")
     if user and user.account_state == INVITED:
         raise HTTPException(403, FIRST_LOGIN_REQUIRED)
-    if user and user.zitadel_sub and not user.password_hash:
-        raise HTTPException(403, "This legacy account needs a local password. Use Forgot password to verify your email and create one.")
+    if user and not user.password_hash:
+        raise HTTPException(403, "This account does not have a password yet. Use Forgot password to verify your email and create one.")
     if not user or not verify_password(data.password, user.password_hash):
         _ip_attempts[ip].append(now())
         if user:
@@ -192,12 +196,11 @@ def first_login_complete(data: FirstLoginCompleteRequest, db: Session = Depends(
 @router.post("/forgot-password", response_model=MessageResponse)
 def forgot_password(data: EmailRequest, db: Session = Depends(get_db)):
     user = db.query(User).filter(User.email == normalize_email(data.email)).one_or_none()
-    # ZITADEL-provisioned accounts predate local email verification. Let each
-    # legacy user prove control of the email imported from ZITADEL, then create
-    # a local password without changing role, tenant scope, or assignments.
+    # Older accounts without a password (and verified accounts that forgot theirs) prove control of
+    # their email with a code, then set a password without changing role, scope or assignments.
     if user and user.account_state == INVITED:
         raise HTTPException(403, FIRST_LOGIN_REQUIRED)
-    if not user or (not user.email_verified_at and not user.zitadel_sub):
+    if not user or not user.email_verified_at:
         return MessageResponse(message="If an eligible account exists, a reset code has been sent")
     return send_otp(db, user, "password_reset")
 

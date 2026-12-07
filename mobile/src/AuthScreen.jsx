@@ -1,0 +1,44 @@
+import { useState } from "react";
+import { ActivityIndicator, KeyboardAvoidingView, Platform, Pressable, SafeAreaView, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
+import { CpcLogo } from "./CpcLogo";
+import { firstLoginComplete, firstLoginStart, firstLoginVerify, forgotPassword, login, resetPassword } from "./api";
+
+const PASSWORD_HINT = "10–30 characters with uppercase, lowercase, number, and special character.";
+
+function passwordError(password) {
+  if (password.length < 10 || password.length > 30) return PASSWORD_HINT;
+  if (!/[a-z]/.test(password) || !/[A-Z]/.test(password) || !/\d/.test(password) || !/[^A-Za-z0-9]/.test(password)) return PASSWORD_HINT;
+  return "";
+}
+
+export function AuthScreen({ onAuthenticated, onBack }) {
+  const [mode, setMode] = useState("login"), [step, setStep] = useState("email"), [email, setEmail] = useState(""), [password, setPassword] = useState(""), [confirm, setConfirm] = useState(""), [code, setCode] = useState(""), [setupToken, setSetupToken] = useState(""), [busy, setBusy] = useState(false), [error, setError] = useState(""), [info, setInfo] = useState("");
+  const changeMode = (next) => { setMode(next); setStep("email"); setPassword(""); setConfirm(""); setCode(""); setSetupToken(""); setError(""); setInfo(""); };
+  const run = async (work) => { setBusy(true); setError(""); try { await work(); } catch (e) { setError(e.message || "The request could not be completed."); } finally { setBusy(false); } };
+  const submitLogin = () => run(async () => { const result = await login(email.trim(), password); await onAuthenticated(result.access_token, email.trim()); });
+  const sendActivation = () => run(async () => { const result = await firstLoginStart(email.trim()); setInfo(result.dev_otp ? `Development code: ${result.dev_otp}` : result.message); setStep("code"); });
+  const verifyActivation = () => run(async () => { const result = await firstLoginVerify(email.trim(), code); setSetupToken(result.setup_token); setInfo(""); setStep("password"); });
+  const completeActivation = () => run(async () => { const invalid = passwordError(password); if (invalid) throw new Error(invalid); if (password !== confirm) throw new Error("Passwords do not match."); await firstLoginComplete(setupToken, password); changeMode("login"); setInfo("Account activated. Sign in with your new password."); });
+  const sendReset = () => run(async () => { const result = await forgotPassword(email.trim()); setInfo(result.dev_otp ? `Development code: ${result.dev_otp}` : result.message); setStep("reset"); });
+  const completeReset = () => run(async () => { const invalid = passwordError(password); if (invalid) throw new Error(invalid); if (password !== confirm) throw new Error("Passwords do not match."); await resetPassword(email.trim(), code, password); changeMode("login"); setInfo("Password reset successfully. Sign in with your new password."); });
+  const title = mode === "login" ? "Welcome back" : mode === "activate" ? "First-time login" : "Reset password";
+  const subtitle = mode === "login" ? "Sign in to your CPC account" : mode === "activate" ? "Activate the account created by your administrator" : "Verify your email and choose a new password";
+  const submit = mode === "login" ? submitLogin : mode === "activate" ? step === "email" ? sendActivation : step === "code" ? verifyActivation : completeActivation : step === "email" ? sendReset : completeReset;
+  const submitLabel = busy ? "Please wait…" : mode === "login" ? "Sign in" : step === "email" ? "Send verification code" : step === "code" ? "Verify code" : mode === "activate" ? "Activate account" : "Reset password";
+  return <SafeAreaView style={styles.safe}><KeyboardAvoidingView style={styles.safe} behavior={Platform.OS === "ios" ? "padding" : undefined}><ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={styles.page}>
+    <Pressable accessibilityRole="button" accessibilityLabel="Back to home" hitSlop={10} onPress={onBack} style={styles.back}><Text style={styles.backText}>← Back to Home</Text></Pressable>
+    <View style={styles.brand}><CpcLogo width={130} /><Text style={styles.brandText}>Critical Power Command</Text></View><View style={styles.card}>
+      <Text style={styles.title}>{title}</Text><Text style={styles.subtitle}>{subtitle}</Text>
+      {mode !== "forgot" && <View style={styles.tabs}><Tab active={mode === "login"} label="Sign in" onPress={() => changeMode("login")} /><Tab active={mode === "activate"} label="First-time login" onPress={() => changeMode("activate")} /></View>}
+      <Field label="Email address" value={email} onChangeText={setEmail} keyboardType="email-address" autoCapitalize="none" editable={!busy && (step === "email" || mode === "login")} />
+      {mode === "login" && <Field label="Password" value={password} onChangeText={setPassword} secureTextEntry editable={!busy} />}
+      {(step === "code" || step === "reset") && <Field label="6-digit verification code" value={code} onChangeText={(value) => setCode(value.replace(/\D/g, "").slice(0, 6))} keyboardType="number-pad" editable={!busy} />}
+      {(step === "password" || step === "reset") && <><Field label="New password" value={password} onChangeText={setPassword} secureTextEntry editable={!busy} /><Field label="Confirm password" value={confirm} onChangeText={setConfirm} secureTextEntry editable={!busy} /><Text style={styles.hint}>{PASSWORD_HINT}</Text></>}
+      {!!info && <Text style={styles.info}>{info}</Text>}{!!error && <Text style={styles.error}>{error}</Text>}
+      <Pressable disabled={busy || !email.trim() || ((step === "code" || step === "reset") && code.length !== 6)} style={[styles.submit, busy && styles.disabled]} onPress={submit}>{busy ? <ActivityIndicator color="#fff" /> : <Text style={styles.submitText}>{submitLabel}</Text>}</Pressable>
+      {mode === "login" ? <><Pressable onPress={() => changeMode("forgot")}><Text style={styles.link}>Forgot password?</Text></Pressable><Text style={styles.note}>New accounts are created by an administrator. Use First-time login to activate yours.</Text></> : mode === "forgot" ? <Pressable onPress={() => changeMode("login")}><Text style={styles.link}>Back to sign in</Text></Pressable> : <Text style={styles.note}>Already activated? Select the Sign in tab above.</Text>}
+    </View></ScrollView></KeyboardAvoidingView></SafeAreaView>;
+}
+function Tab({ active, label, onPress }) { return <Pressable style={[styles.tab, active && styles.tabActive]} onPress={onPress}><Text style={[styles.tabText, active && styles.tabTextActive]}>{label}</Text></Pressable>; }
+function Field({ label, ...props }) { return <View style={styles.field}><Text style={styles.label}>{label}</Text><TextInput style={styles.input} placeholderTextColor="#8796aa" {...props} /></View>; }
+const styles = StyleSheet.create({ safe: { flex: 1, backgroundColor: "#06172a" }, page: { flexGrow: 1, justifyContent: "center", padding: 20, paddingVertical: 36 }, back: { alignSelf: "flex-start", paddingVertical: 8, paddingRight: 12, marginBottom: 8 }, backText: { color: "#dbeafe", fontSize: 14, fontWeight: "800" }, brand: { alignItems: "center", marginBottom: 22 }, brandText: { color: "#b8c8dc", fontSize: 12, fontWeight: "700", marginTop: 8, letterSpacing: .5 }, card: { width: "100%", maxWidth: 480, alignSelf: "center", backgroundColor: "#fff", borderRadius: 18, padding: 22 }, title: { color: "#0f172a", fontSize: 25, fontWeight: "900", textAlign: "center" }, subtitle: { color: "#64748b", fontSize: 13, lineHeight: 19, textAlign: "center", marginTop: 6, marginBottom: 18 }, tabs: { flexDirection: "row", borderRadius: 10, backgroundColor: "#eef2f7", padding: 3, marginBottom: 15 }, tab: { flex: 1, paddingVertical: 10, alignItems: "center", borderRadius: 8 }, tabActive: { backgroundColor: "#fff" }, tabText: { color: "#64748b", fontSize: 12, fontWeight: "700" }, tabTextActive: { color: "#1667d9" }, field: { marginBottom: 13 }, label: { color: "#334155", fontSize: 12, fontWeight: "800", marginBottom: 6 }, input: { minHeight: 48, borderWidth: 1, borderColor: "#cbd5e1", borderRadius: 10, color: "#0f172a", paddingHorizontal: 13, fontSize: 15 }, hint: { color: "#64748b", fontSize: 11, lineHeight: 16, marginTop: -4, marginBottom: 10 }, info: { color: "#075985", backgroundColor: "#e0f2fe", padding: 10, borderRadius: 8, fontSize: 12, marginBottom: 10 }, error: { color: "#b91c1c", backgroundColor: "#fee2e2", padding: 10, borderRadius: 8, fontSize: 12, marginBottom: 10 }, submit: { minHeight: 49, borderRadius: 10, backgroundColor: "#1469f5", alignItems: "center", justifyContent: "center", marginTop: 3 }, submitText: { color: "#fff", fontSize: 15, fontWeight: "900" }, disabled: { opacity: .6 }, link: { color: "#1469f5", textAlign: "center", fontWeight: "800", fontSize: 13, marginTop: 16 }, note: { color: "#64748b", textAlign: "center", fontSize: 11, lineHeight: 16, marginTop: 13 } });

@@ -54,8 +54,7 @@ export function Header() {
   const previewAlarms = [...activeAlarms]
     .sort((a, b) => Number(!!a.ack_by) - Number(!!b.ack_by) || new Date(b.occurred_at).getTime() - new Date(a.occurred_at).getTime())
     .slice(0, 5);
-  // Zitadel's ID token here doesn't carry name/email claims — `me` (from our own
-  // /api/me, backed by the UserInfo-endpoint fetch) is the reliable source.
+  // The stored session only carries the email; `me` (from /api/me) is the reliable source.
   const displayName = me?.display_name || me?.email || auth.user?.profile.name || auth.user?.profile.email;
   const displayEmail = me?.email || auth.user?.profile.email;
   const roleLabel = me ? (me.role && ROLE_LABEL[me.role]) || "No role assigned" : "Signed in";
@@ -70,6 +69,7 @@ export function Header() {
     "Map View": { icon: IconMap, subtitle: "Monitor facilities and systems across the network" },
     Alarms: { icon: IconAlert, subtitle: "Review active events and power-system alerts" },
     Analytics: { icon: IconDashboard, subtitle: "Explore operational performance and system insights" },
+    Trending: { icon: IconDashboard, subtitle: "Build ad-hoc equipment telemetry queries" },
     Settings: { icon: IconSettings, subtitle: "Configure platform preferences and integrations" },
   }[title] || { icon: IconDashboard, subtitle: "Critical Power Command" };
   const HeadingIcon = headingDetails.icon;

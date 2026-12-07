@@ -75,6 +75,7 @@ export function InfoCard({
   subtitle,
   stats,
   statusLabel,
+  statusDetail,
   onClick,
   disabled = false,
   icon: Icon,
@@ -85,6 +86,8 @@ export function InfoCard({
   subtitle?: string | null;
   stats: InfoCardStat[];
   statusLabel?: string;
+  /** Optional availability breakdown displayed directly below the status pill. */
+  statusDetail?: ReactNode;
   onClick?: () => void;
   disabled?: boolean;
   icon?: typeof IconDashboard;
@@ -124,7 +127,12 @@ export function InfoCard({
           )}
           <div className="info-card-title" title={typeof title === "string" ? title : undefined}>{title}</div>
         </div>
-        {status && <StatusPill status={status} label={statusLabel} />}
+        {status && (
+          <div className="info-card-status-block">
+            <StatusPill status={status} label={statusLabel} />
+            {statusDetail && <div className="info-card-status-detail">{statusDetail}</div>}
+          </div>
+        )}
       </div>
       {subtitle && <div className="reseller-label">{subtitle}</div>}
       <div className="info-card-body">
