@@ -34,11 +34,14 @@ def name_code(name: str | None) -> str:
 def unique_customer_code(db: Session, name: str) -> str:
     """A CUSTCODE no other customer uses — ASTE, then ASTE2, ASTE3, ... — so PNUMBERs never collide."""
     base = name_code(name)
-    taken = {code for (code,) in db.query(Company.customer_code).filter(Company.customer_code.like(f"{base}%"))}
-    code, suffix = base, 2
-    while code in taken:
-        code, suffix = f"{base}{suffix}", suffix + 1
-    return code
+    taken = {code for (code,) in db.query(Company.customer_code) if code}
+    if base not in taken:
+        return base
+    for suffix in range(2, 10):
+        code = f"{base[:3]}{suffix}"
+        if code not in taken:
+            return code
+    raise ValueError(f"No available four-character CUSTCODE remains for {base}")
 
 
 def customer_code(db: Session, company: Company) -> str:

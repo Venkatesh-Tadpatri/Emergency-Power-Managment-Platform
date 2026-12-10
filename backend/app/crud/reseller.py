@@ -1,4 +1,5 @@
 from sqlalchemy import func
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.models.reseller import Reseller
@@ -52,4 +53,11 @@ def unarchive_reseller(db: Session, reseller: Reseller) -> Reseller:
 
 def delete_reseller(db: Session, reseller: Reseller) -> None:
     db.delete(reseller)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise ValueError(
+            "This reseller cannot be permanently deleted because it still has linked customers, sites, systems, or users. "
+            "Remove the linked records first, or keep the reseller archived."
+        ) from exc

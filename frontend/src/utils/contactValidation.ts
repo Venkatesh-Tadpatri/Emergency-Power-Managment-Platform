@@ -55,7 +55,22 @@ export function apiErrorMessage(error: unknown, fallback: string): string {
   const detail = (error as { response?: { data?: { detail?: unknown } } })?.response?.data?.detail;
   if (typeof detail === "string") return detail;
   if (Array.isArray(detail)) {
-    const messages = detail.map((item) => String(item?.msg || "").replace(/^Value error, /, "")).filter(Boolean);
+    const fieldLabels: Record<string, string> = {
+      first_name: "First name",
+      last_name: "Last name",
+      email: "Email",
+      contact_number: "Contact phone",
+      contact_name: "Primary contact name",
+      contact_email: "Contact email",
+      contact_phone: "Contact phone",
+      name: "Company name",
+    };
+    const messages = detail.map((item) => {
+      const rawPath = Array.isArray(item?.loc) ? item.loc.filter((part: unknown) => part !== "body").join(".") : "";
+      const field = rawPath.split(".").pop() || "";
+      const message = String(item?.msg || "").replace(/^Value error, /, "");
+      return message ? `${fieldLabels[field] || field || "Request"}: ${message}` : "";
+    }).filter(Boolean);
     if (messages.length) return messages.map((message) => message.charAt(0).toUpperCase() + message.slice(1)).join(". ");
   }
   return fallback;

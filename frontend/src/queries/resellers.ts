@@ -81,3 +81,18 @@ export function useDeleteReseller() {
     onSuccess: () => qc.invalidateQueries({ queryKey: ["resellers"] }),
   });
 }
+
+export function useMoveResellerCustomers() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: async ({ id, replacementResellerId }: { id: string; replacementResellerId: string }) =>
+      (await api.post<{ moved_customers: number; moved_sites: number; moved_systems: number; moved_users: number }>(`/api/resellers/${id}/move-customers`, { replacement_reseller_id: replacementResellerId })).data,
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ["companies"] });
+      void qc.invalidateQueries({ queryKey: ["resellers"] });
+      void qc.invalidateQueries({ queryKey: ["sites"] });
+      void qc.invalidateQueries({ queryKey: ["systems"] });
+      void qc.invalidateQueries({ queryKey: ["users"] });
+    },
+  });
+}

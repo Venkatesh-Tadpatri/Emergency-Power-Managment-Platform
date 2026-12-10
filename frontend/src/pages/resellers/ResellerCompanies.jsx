@@ -18,6 +18,7 @@ import { activeAlarmOnly } from "../../utils/alarmClassification";
 import { CONTACT_NAME_MAX, EMAIL_MAX, apiErrorMessage, contactNameError, joinPhone, optionalEmailError, optionalPhoneError, sanitizeContactName, splitStoredPhone } from "../../utils/contactValidation";
 import { phoneDigitLimit } from "../../components/users/userFields";
 import { COUNTRY_CODES, DEFAULT_COUNTRY } from "../auth/countryCodes";
+import { useCreateUser } from "../../queries/users";
 
 export function ResellerCompanies({ resellerIdOverride, dashboard = false } = {}) {
   const { resellerId: routeResellerId } = useParams();
@@ -34,6 +35,7 @@ export function ResellerCompanies({ resellerIdOverride, dashboard = false } = {}
   const { data: sites } = useSites();
   const { data: alarms } = useAlarms({ resellerId });
   const createCompany = useCreateCompany();
+  const createUser = useCreateUser();
   const updateCompany = useUpdateCompany();
   const archiveCompany = useArchiveCompany();
   const [editing, setEditing] = useState(null);
@@ -58,7 +60,7 @@ export function ResellerCompanies({ resellerIdOverride, dashboard = false } = {}
     setForm({ name: company.name, address: company.address || "", contact_name: company.contact_name || "", contact_email: company.contact_email || "", phoneCountry: phone.country, contact_phone: phone.phone, notes: company.notes || "" });
     setEditing(company);
   };
-  const isSaving = createCompany.isPending || updateCompany.isPending;
+  const isSaving = createCompany.isPending || updateCompany.isPending || createUser.isPending;
   const formErrors = {
     contact_name: contactNameError(form.contact_name),
     contact_email: optionalEmailError(form.contact_email),
@@ -71,6 +73,7 @@ export function ResellerCompanies({ resellerIdOverride, dashboard = false } = {}
     setSaveError("");
     setFormSubmitted(true);
     if (Object.values(formErrors).some(Boolean)) return;
+    if (editing === "new" && (!form.contact_name.trim() || !form.contact_email.trim() || !form.contact_phone.trim())) { setSaveError("Primary contact name, email, and phone are required to create the customer admin account."); toast.error("Enter the customer admin name, email, and phone."); return; }
     const duplicate = (companies || []).find(company => company.id !== editing?.id && company.name.trim().toLowerCase() === form.name.trim().toLowerCase());
     if (duplicate) { const message = `A customer named "${duplicate.name}" already exists.`; setSaveError(message); toast.error(message); return; }
     const data = {
@@ -78,7 +81,16 @@ export function ResellerCompanies({ resellerIdOverride, dashboard = false } = {}
       contact_name: form.contact_name.trim().replace(/\s+/g, " "), contact_email: form.contact_email.trim(),
       contact_phone: joinPhone(form.phoneCountry, form.contact_phone), notes: form.notes,
     };
-    const onSuccess = (saved) => { setEditing(null); toast.success(editing === "new" ? `Customer "${saved.name}" created successfully (CUSTCODE ${saved.customer_code}).` : `Customer "${saved.name}" updated successfully.`); };
+    const onSuccess = async (saved) => {
+      if (editing === "new") {
+        const nameParts = data.contact_name.trim().split(/\s+/);
+        try {
+          const invited = await createUser.mutateAsync({ first_name: nameParts.shift() || data.contact_name, last_name: nameParts.join(" ") || "Admin", email: data.contact_email, contact_number: data.contact_phone || "", reseller_id: resellerId, company_id: saved.id, role: "company_admin" });
+          setEditing(null);
+          toast.success(`Customer "${saved.name}" created successfully.${invited.email_sent ? " The customer admin account was created and the first-time login email was sent." : ` ${invited.message}`}`);
+        } catch (error) { const message = apiErrorMessage(error, "Customer created, but the customer admin account could not be created."); setSaveError(message); toast.error(message); }
+      } else { setEditing(null); toast.success(`Customer "${saved.name}" updated successfully.`); }
+    };
     const onError = (error) => { const message = apiErrorMessage(error, "Unable to save the customer. Please try again."); setSaveError(message); toast.error(message); };
     if (editing === "new") createCompany.mutate({ ...data, reseller_id: resellerId }, { onSuccess, onError });
     else if (editing) updateCompany.mutate({ id: editing.id, data }, { onSuccess, onError });

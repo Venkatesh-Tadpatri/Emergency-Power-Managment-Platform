@@ -1,6 +1,7 @@
 import base64
 
-from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, status
+from fastapi import APIRouter, Body, Depends, File, HTTPException, UploadFile, status
+from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from app.auth.dependencies import get_current_user
@@ -8,9 +9,14 @@ from app.auth.permissions import can_manage_resellers, can_view_reseller
 from app.crud import reseller as crud
 from app.database import get_db
 from app.models.user import User
+from app.models.company import Customer
 from app.schemas.reseller import ResellerCreate, ResellerRead, ResellerUpdate
 
 router = APIRouter(prefix="/api/resellers", tags=["resellers"])
+
+
+class ResellerDeleteRequest(BaseModel):
+    replacement_reseller_id: str | None = None
 
 
 def _can_manage_branding(user: User, reseller_id: str) -> bool:
@@ -135,11 +141,47 @@ def unarchive_reseller(
 
 @router.delete("/{reseller_id}/permanent", status_code=status.HTTP_204_NO_CONTENT)
 def delete_reseller_permanently(
-    reseller_id: str, db: Session = Depends(get_db), user: User = Depends(get_current_user)
+    reseller_id: str, data: ResellerDeleteRequest | None = Body(default=None), db: Session = Depends(get_db), user: User = Depends(get_current_user)
 ):
     if not can_manage_resellers(user):
         raise HTTPException(status.HTTP_403_FORBIDDEN, "only superadmin can manage resellers")
     reseller = crud.get_reseller(db, reseller_id)
     if not reseller:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "reseller not found")
-    crud.delete_reseller(db, reseller)
+    customers = db.query(Customer).filter(Customer.reseller_id == reseller_id).all()
+    if customers:
+        raise HTTPException(status.HTTP_409_CONFLICT, "Move this reseller's customers to another reseller before deleting it.")
+    try:
+        crud.delete_reseller(db, reseller)
+    except ValueError as exc:
+        raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
+
+
+@router.post("/{reseller_id}/move-customers")
+def move_reseller_customers(
+    reseller_id: str,
+    data: ResellerDeleteRequest,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    if not can_manage_resellers(user):
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "only superadmin can manage resellers")
+    reseller = crud.get_reseller(db, reseller_id)
+    replacement_id = data.replacement_reseller_id
+    if not reseller:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "reseller not found")
+    if not replacement_id or replacement_id == reseller_id:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "Select a different replacement reseller.")
+    replacement = crud.get_reseller(db, replacement_id)
+    if not replacement or replacement.status == "archived":
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "Select an active replacement reseller.")
+    customers = db.query(Customer).filter(Customer.reseller_id == reseller_id).all()
+    customer_ids = [customer.id for customer in customers]
+    site_count = sum(len(customer.sites) for customer in customers)
+    system_count = sum(len(customer.systems) for customer in customers)
+    user_query = db.query(User).filter((User.reseller_id == reseller_id) | User.company_id.in_(customer_ids or ["__none__"]))
+    for customer in customers:
+        customer.reseller_id = replacement_id
+    user_count = user_query.update({User.reseller_id: replacement_id}, synchronize_session=False)
+    db.commit()
+    return {"moved_customers": len(customers), "moved_sites": site_count, "moved_systems": system_count, "moved_users": user_count, "replacement_reseller_id": replacement_id}

@@ -14,6 +14,7 @@ import {
   type AtsTelemetry, type DeviceHistory, type GeneratorTelemetry, type HistoryRange,
 } from "../../hooks/useTelemetry";
 import { useCompanies } from "../../queries/companies";
+import { useResellers } from "../../queries/resellers";
 import { useAllAts, useAllGenerators, useAllPanels, useSites, useSystems } from "../../queries/systems";
 
 const VIEWS = [
@@ -43,6 +44,7 @@ const isRange = (value: string | null): value is HistoryRange => HISTORY_RANGES.
 export function Analytics() {
   const [params, setParams] = useSearchParams();
   const companyFilter = params.get("companyId") || "";
+  const resellerFilter = params.get("resellerId") || "";
   const siteFilter = params.get("siteId") || "";
   const systemFilter = params.get("systemId") || "";
   const range: HistoryRange = isRange(params.get("range")) ? params.get("range") as HistoryRange : "24h";
@@ -56,21 +58,25 @@ export function Analytics() {
   };
 
   const { data: companies } = useCompanies();
+  const { data: resellers } = useResellers();
   const { data: sites } = useSites(companyFilter || undefined, { enabled: !!companyFilter });
   const { data: allSystems, isPending: systemsPending } = useSystems();
   const { data: allPanels } = useAllPanels();
   const { data: allGenerators } = useAllGenerators();
   const { data: allAts } = useAllAts();
 
-  const company = companies?.find((item) => item.id === companyFilter);
+  const visibleCompanies = (companies ?? []).filter((item) => item.status !== "archived" && (!resellerFilter || item.reseller_id === resellerFilter));
+  const company = visibleCompanies.find((item) => item.id === companyFilter);
   const site = sites?.find((item) => item.id === siteFilter);
   const scopeSystems = useMemo(() => (allSystems ?? []).filter((system) => !system.archived
+    && (!resellerFilter || visibleCompanies.some((companyItem) => companyItem.id === system.company_id))
     && (!companyFilter || system.company_id === companyFilter)
     && (!siteFilter || system.site_id === siteFilter)
-    && (!systemFilter || system.id === systemFilter)), [allSystems, companyFilter, siteFilter, systemFilter]);
+    && (!systemFilter || system.id === systemFilter)), [allSystems, companyFilter, resellerFilter, siteFilter, systemFilter, visibleCompanies]);
   const systemChoices = useMemo(() => (allSystems ?? []).filter((system) => !system.archived
+    && (!resellerFilter || visibleCompanies.some((companyItem) => companyItem.id === system.company_id))
     && (!companyFilter || system.company_id === companyFilter)
-    && (!siteFilter || system.site_id === siteFilter)), [allSystems, companyFilter, siteFilter]);
+    && (!siteFilter || system.site_id === siteFilter)), [allSystems, companyFilter, resellerFilter, siteFilter, visibleCompanies]);
   const selectedSystem = scopeSystems.find((system) => system.id === systemFilter);
 
   usePageHeader("Analytics", company
@@ -157,9 +163,10 @@ export function Analytics() {
     </section>
 
     <div className="analytics-filters">
-      <label>Customer<select value={companyFilter} onChange={(e) => update({ companyId: e.target.value || null, siteId: null, systemId: null, device: null })}><option value="">All customers</option>{(companies ?? []).filter((item) => item.status !== "archived").map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</select></label>
-      <label>Site<select value={siteFilter} onChange={(e) => update({ siteId: e.target.value || null, systemId: null, device: null })} disabled={!companyFilter}><option value="">All sites</option>{(sites ?? []).map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</select></label>
-      <label>System<select value={systemFilter} onChange={(e) => update({ systemId: e.target.value || null, device: null })}><option value="">All systems</option>{systemChoices.map((item) => <option key={item.id} value={item.id}>{item.name}{item.site_name ? ` · ${item.site_name}` : ""}</option>)}</select></label>
+      <label>Reseller<select value={resellerFilter} onChange={(e) => update({ resellerId: e.target.value || null, companyId: null, siteId: null, systemId: null, device: null })}><option value="">All resellers</option>{(resellers ?? []).filter((item) => item.status !== "archived").map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</select></label>
+      <label>Customer<select value={companyFilter} disabled={!resellerFilter && (resellers ?? []).filter((item) => item.status !== "archived").length > 1} onChange={(e) => update({ companyId: e.target.value || null, siteId: null, systemId: null, device: null })}><option value="">{resellerFilter ? "All customers" : "Select a reseller first"}</option>{visibleCompanies.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</select></label>
+      <label>Site<select value={siteFilter} onChange={(e) => update({ siteId: e.target.value || null, systemId: null, device: null })} disabled={!companyFilter}><option value="">{companyFilter ? "All sites" : "Select a customer first"}</option>{(sites ?? []).map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</select></label>
+      <label>System<select value={systemFilter} disabled={!siteFilter} onChange={(e) => update({ systemId: e.target.value || null, device: null })}><option value="">{siteFilter ? "All systems" : "Select a site first"}</option>{systemChoices.map((item) => <option key={item.id} value={item.id}>{item.name}{item.site_name ? ` · ${item.site_name}` : ""}</option>)}</select></label>
     </div>
 
     <div className="analytics-tabs" role="tablist" aria-label="Analytics views">

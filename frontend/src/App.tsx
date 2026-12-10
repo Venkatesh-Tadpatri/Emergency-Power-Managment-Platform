@@ -80,23 +80,10 @@ function Gate() {
 function PortalBootstrap() {
   const auth = useAuth();
   const meQuery = useMe(auth.isAuthenticated);
-
-  // Do not mount the shell until the profile is available.  Previously the
-  // header/sidebar briefly rendered with no `me` data and displayed the
-  // misleading generic labels "Signed in" / "Welcome back, there!".
-  if (meQuery.isPending) {
-    const identity = auth.user?.profile.email || auth.user?.profile.preferred_username || "your account";
-    return <div className="portal-bootstrap">
-      <img src="/images/cpc-logo.png" alt="CPC" />
-      <strong>Signing in as {identity}</strong>
-      <span>Loading your portal access...</span>
-      <div className="portal-bootstrap-bar"><i /></div>
-    </div>;
-  }
-
-  if (meQuery.isError) {
-    return <div className="portal-bootstrap"><img src="/images/cpc-logo.png" alt="CPC" /><strong>Unable to load your portal</strong><span>Your session is signed in, but the user profile could not be loaded.</span><button className="header-btn primary" onClick={() => meQuery.refetch()}>Retry</button></div>;
-  }
+  // Do not block the entire portal on the profile request. The API can be slow
+  // or temporarily unavailable; the shell can still render using the locally
+  // stored identity while profile data and page queries load independently.
+  void meQuery;
 
   return (
     <Routes>

@@ -19,7 +19,7 @@ class Customer(Base, UUIDPKMixin, TimestampMixin):
     logo_data: Mapped[str | None] = mapped_column(Text)
     # CUSTCODE: assigned once when the customer is created and never changed (it prefixes every
     # PNUMBER, e.g. ASTEP01, so it must not follow later renames).
-    customer_code: Mapped[str | None] = mapped_column(String(12), index=True)
+    customer_code: Mapped[str | None] = mapped_column(String(4), index=True, unique=True)
     notes: Mapped[str | None] = mapped_column(Text)
 
     reseller: Mapped["Reseller"] = relationship(back_populates="customers")

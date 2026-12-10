@@ -9,6 +9,7 @@ import { useReseller } from "../../queries/resellers";
 import { HeaderProvider } from "./HeaderContext";
 import { Header } from "./Header";
 import { Sidebar } from "./Sidebar";
+import { currentNavState } from "./navContext";
 
 const SIDEBAR_COLLAPSED_KEY = "cpc.sidebarCollapsed";
 
@@ -50,6 +51,7 @@ export function AppShell() {
   const displayEmail = me?.email || auth.user?.profile.email;
   const roleLabel = me ? (me.role && ROLE_LABEL[me.role]) || "No role assigned" : "Signed in";
   const initials = (displayEmail || "?").slice(0, 2).toUpperCase();
+  const openProfile = () => navigate("/profile", { state: currentNavState() });
 
   return (
     <HeaderProvider>
@@ -71,10 +73,10 @@ export function AppShell() {
         </div>
         <Sidebar />
         <div className="sidebar-footer">
-          <div className="avatar" style={{ cursor: "pointer" }} onClick={() => navigate("/profile")}>
+          <div className="avatar" style={{ cursor: "pointer" }} onClick={openProfile}>
             {initials}
           </div>
-          <div style={{ cursor: "pointer" }} onClick={() => navigate("/profile")}>
+          <div style={{ cursor: "pointer" }} onClick={openProfile}>
             <div className="user-name">{displayName || "Signed in"}</div>
             <div className="user-role">{roleLabel}</div>
           </div>

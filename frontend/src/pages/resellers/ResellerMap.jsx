@@ -18,14 +18,15 @@ export function ResellerMap() {
   const { data: systems } = useSystems();
   const { data: alarms } = useAlarms({ resellerId });
   const [customerFilter, setCustomerFilter] = useState("");
+  const activeCompanies = (companies || []).filter((company) => company.status !== "archived");
 
   usePageHeader("Map View", [
     { label: "Resellers", onClick: () => navigate("/resellers") },
     { label: reseller?.name || "", onClick: () => navigate(`/resellers/${resellerId}`) },
   ]);
 
-  const companyIds = new Set((companies || []).map((company) => company.id));
-  const companiesById = new Map((companies || []).map((company) => [company.id, company]));
+  const companyIds = new Set(activeCompanies.map((company) => company.id));
+  const companiesById = new Map(activeCompanies.map((company) => [company.id, company]));
   const activeSites = (sites || []).filter(
     (site) => site.status !== "archived" && companyIds.has(site.customer_id) && (!customerFilter || site.customer_id === customerFilter),
   );
@@ -61,7 +62,7 @@ export function ResellerMap() {
       <label htmlFor="reseller-map-customer">Customer</label>
       <select id="reseller-map-customer" value={customerFilter} onChange={(event) => setCustomerFilter(event.target.value)}>
         <option value="">All customers</option>
-        {(companies || []).map((company) => <option key={company.id} value={company.id}>{company.name}</option>)}
+        {activeCompanies.map((company) => <option key={company.id} value={company.id}>{company.name}</option>)}
       </select>
     </div>
 
@@ -76,7 +77,7 @@ export function ResellerMap() {
 
     <div className="map-stats">
       <div className="map-stats-title">{reseller?.name}</div>
-      <div className="map-stat-row"><span>Customers</span><strong>{customerFilter ? 1 : companies?.length ?? 0}</strong></div>
+      <div className="map-stat-row"><span>Customers</span><strong>{customerFilter ? 1 : activeCompanies.length}</strong></div>
       <div className="map-stat-row"><span>Sites</span><strong>{activeSites.length}</strong></div>
       <div className="map-stat-row"><span>Mapped</span><strong>{mappedSites.length}</strong></div>
       <div className="map-stat-row"><span>Systems</span><strong>{resellerSystems.length}</strong></div>

@@ -24,6 +24,7 @@ export function AlarmWorkspace({ title = "Alarms", crumbs = [], resellerId, comp
   const [severity, setSeverity] = useState("");
   const [systemFilter, setSystemFilter] = useState("");
   const [customerFilter, setCustomerFilter] = useState("");
+  const [resellerFilter, setResellerFilter] = useState(resellerId || "");
   const [siteFilter, setSiteFilter] = useState("");
   const [statusFilter, setStatusFilter] = useState("");
   const [dateFrom, setDateFrom] = useState("");
@@ -34,10 +35,11 @@ export function AlarmWorkspace({ title = "Alarms", crumbs = [], resellerId, comp
   const navigate = useNavigate();
   const { data: severityDefs } = useSeverityDefinitions();
   const severityOption = (value, fallback) => <option value={value} title={severityDefs?.[value]?.definition}>{severityDefs?.[value]?.label || fallback}</option>;
-  const { data: alarms, isPending } = useAlarms({ resellerId, companyId }, { enabled: true });
+  const effectiveResellerId = resellerId || resellerFilter || undefined;
+  const { data: alarms, isPending } = useAlarms({ resellerId: effectiveResellerId, companyId }, { enabled: true });
   const { data: systems } = useSystems(companyId);
   const { data: sites } = useSites(companyId);
-  const { data: companies } = useCompanies(resellerId);
+  const { data: companies } = useCompanies(effectiveResellerId);
   const { data: resellers } = useResellers();
   const selectedSystemId = selectedDeviceAlarm?.system_id;
   const { data: selectedSystemAts } = useSystemAts(selectedSystemId);
@@ -124,16 +126,20 @@ export function AlarmWorkspace({ title = "Alarms", crumbs = [], resellerId, comp
 
     <div className="alarm-history-filters">
       <input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search alarms and events…" aria-label="Search alarm records" />
-      {!companyId && <select value={customerFilter} onChange={(event) => { setCustomerFilter(event.target.value); setSiteFilter(""); setSystemFilter(""); }} aria-label="Filter by customer">
-        <option value="">All customers</option>
+      {!resellerId && !companyId && <select value={resellerFilter} onChange={(event) => { setResellerFilter(event.target.value); setCustomerFilter(""); setSiteFilter(""); setSystemFilter(""); }} aria-label="Filter by reseller">
+        <option value="">All resellers</option>
+        {activeResellers.map((reseller) => <option key={reseller.id} value={reseller.id}>{reseller.name}</option>)}
+      </select>}
+      {!companyId && <select value={customerFilter} disabled={!effectiveResellerId && activeResellers.length > 1} onChange={(event) => { setCustomerFilter(event.target.value); setSiteFilter(""); setSystemFilter(""); }} aria-label="Filter by customer">
+        <option value="">{effectiveResellerId ? "All customers" : "Select a reseller first"}</option>
         {activeCompanies.map((company) => <option key={company.id} value={company.id}>{company.name}</option>)}
       </select>}
-      {!siteId && <select value={siteFilter} onChange={(event) => { setSiteFilter(event.target.value); setSystemFilter(""); }} aria-label="Filter by site">
-        <option value="">All sites</option>
+      {!siteId && <select value={siteFilter} disabled={!companyId && !customerFilter} onChange={(event) => { setSiteFilter(event.target.value); setSystemFilter(""); }} aria-label="Filter by site">
+        <option value="">{companyId || customerFilter ? "All sites" : "Select a customer first"}</option>
         {filterSites.map((site) => <option key={site.id} value={site.id}>{site.name}</option>)}
       </select>}
-      <select value={systemFilter} onChange={(event) => setSystemFilter(event.target.value)} aria-label="Filter by system">
-        <option value="">All systems</option>
+      <select value={systemFilter} disabled={!siteId && !siteFilter} onChange={(event) => setSystemFilter(event.target.value)} aria-label="Filter by system">
+        <option value="">{siteId || siteFilter ? "All systems" : "Select a site first"}</option>
         {filterSystems.filter((system) => !siteFilter || system.site_id === siteFilter).map((system) => <option key={system.id} value={system.id}>{system.name}</option>)}
       </select>
       <select value={severity} onChange={(event) => setSeverity(event.target.value)} aria-label="Filter by severity">
@@ -147,7 +153,7 @@ export function AlarmWorkspace({ title = "Alarms", crumbs = [], resellerId, comp
       </select>
       <label className="alarm-date-filter">From <DateInput value={dateFrom} onChange={setDateFrom} max={dateTo || undefined} ariaLabel="From date" /></label>
       <label className="alarm-date-filter">To <DateInput value={dateTo} onChange={setDateTo} min={dateFrom || undefined} ariaLabel="To date" /></label>
-      {(search || customerFilter || siteFilter || systemFilter || severity || statusFilter || dateFrom || dateTo) && <button className="header-btn" onClick={() => { setSearch(""); setCustomerFilter(""); setSiteFilter(""); setSystemFilter(""); setSeverity(""); setStatusFilter(""); setDateFrom(""); setDateTo(""); }}>Clear filters</button>}
+      {(search || resellerFilter || customerFilter || siteFilter || systemFilter || severity || statusFilter || dateFrom || dateTo) && <button className="header-btn" onClick={() => { setSearch(""); if (!resellerId) setResellerFilter(""); setCustomerFilter(""); setSiteFilter(""); setSystemFilter(""); setSeverity(""); setStatusFilter(""); setDateFrom(""); setDateTo(""); }}>Clear filters</button>}
       <button type="button" className="header-btn" title="Which points alarm, their severity and delay" onClick={() => navigate(`/alarm-configuration${companyId ? `?company=${companyId}` : ""}`)}>Alarm configuration</button>
     </div>
 

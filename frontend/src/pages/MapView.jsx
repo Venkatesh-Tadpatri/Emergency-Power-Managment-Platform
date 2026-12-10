@@ -131,8 +131,8 @@ export function MapView() {
         </select>
       </>}
       <label htmlFor="fleet-map-customer">Customer</label>
-      <select id="fleet-map-customer" value={customerFilter} onChange={(event) => { setCustomerFilter(event.target.value); setSelectedSiteId(""); }}>
-        <option value="">{resellerFilter ? "All customers of this reseller" : "All customers"}</option>
+      <select id="fleet-map-customer" value={customerFilter} disabled={!resellerFilter} onChange={(event) => { setCustomerFilter(event.target.value); setSelectedSiteId(""); }}>
+        <option value="">{resellerFilter ? "All customers of this reseller" : "Select a reseller first"}</option>
         {scopedCompanies.map((company) => <option key={company.id} value={company.id}>{company.name}</option>)}
       </select>
       <div className="map-search">

@@ -1,8 +1,16 @@
 import axios from "axios";
 import { reportClientError } from "../utils/errorReporting";
 
+// Local development must never send browser requests to the hosted test API.
+// This also protects against a stale Vite bundle or an inherited Docker env
+// value when the app is opened at localhost.
+const configuredApiBase = import.meta.env.VITE_API_BASE;
+const apiBase = window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1"
+  ? "http://localhost:8000"
+  : configuredApiBase;
+
 export const api = axios.create({
-  baseURL: import.meta.env.VITE_API_BASE,
+  baseURL: apiBase,
   timeout: 20_000,
 });
 

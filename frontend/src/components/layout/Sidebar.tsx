@@ -93,6 +93,11 @@ export function Sidebar() {
   const companyIdFromRoute = companyMatch?.params.companyId;
   const systemId = systemMatch?.params.systemId;
   const siteId = siteMatch?.params.siteId;
+  // Keep the remembered hierarchy for loading the correct scoped sidebar, but
+  // only mark a system selected when the current URL is actually that system.
+  // Otherwise returning to a site dashboard leaves both Dashboard and the last
+  // system highlighted.
+  const selectedSystemId = path.startsWith("/systems/") ? systemId : undefined;
 
   const { data: systemForNav } = useSystem(systemId);
   const companyId = companyIdFromRoute || systemForNav?.company_id;
@@ -198,7 +203,12 @@ export function Sidebar() {
     return (
       <div className="sidebar-nav">
         {showBack && (
-          <div className="scope-header" onClick={() => navigate(backTarget)}>
+          <div className="scope-header" onClick={() => {
+            // Sidebar back means “the page I came from”. The hierarchy target
+            // remains a safe fallback for a directly opened/deep-linked page.
+            if (location.key !== "default") navigate(-1);
+            else navigate(backTarget);
+          }}>
             <span className="scope-back-label">&larr; {backLabel}</span>
           </div>
         )}
@@ -222,7 +232,7 @@ export function Sidebar() {
           {activeSiteId && activeSystemsForNav.map((s) => (
             <div
               key={s.id}
-              className={`nav-item sys-nav-item${systemId === s.id ? " active" : ""}`}
+              className={`nav-item sys-nav-item${selectedSystemId === s.id ? " active" : ""}`}
               onClick={() => navigate(`/systems/${s.id}`)}
               title={s.name}
             >
@@ -257,7 +267,10 @@ export function Sidebar() {
     return (
       <div className="sidebar-nav">
         {me?.role === "superadmin" && (
-          <div className="scope-header" onClick={() => navigate("/resellers")}>
+          <div className="scope-header" onClick={() => {
+            if (location.key !== "default") navigate(-1);
+            else navigate("/resellers");
+          }}>
             <span className="scope-back-label">&larr; Back</span>
           </div>
         )}

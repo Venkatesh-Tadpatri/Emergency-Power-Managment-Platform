@@ -190,12 +190,13 @@ def otp_email(purpose: str, name: str | None, code: str, expiry_minutes: int) ->
     )
 
 
-def send_account_created_email(to: str, name: str | None, invited_by: str | None, access_preassigned: bool = False) -> bool:
+def send_account_created_email(to: str, name: str | None, invited_by: str | None, access_preassigned: bool = False, account_context: str | None = None) -> bool:
     by = f" by {invited_by}" if invited_by else ""
+    assignment = f" {account_context}" if account_context else ""
     content = EmailContent(
         subject="Your CPC account has been created",
         greeting_name=name,
-        intro=[f"An account has been created for you on Critical Power Command (CPC){by}. Your sign-in email is {to}."],
+        intro=[f"An account has been created for you on Critical Power Command (CPC){by}.{assignment} Your sign-in email is {to}."],
         steps=[
             "Open the CPC sign-in page using the button below.",
             "Choose \"First-time login\" and enter your email address.",

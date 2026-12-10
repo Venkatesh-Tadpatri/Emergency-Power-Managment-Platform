@@ -208,8 +208,8 @@ export function UserDirectory({
           <option value="all">All resellers</option>
           {resellers.filter((item) => item.status !== "archived").map((item) => <option value={item.id} key={item.id}>{item.name}</option>)}
         </select>}
-        {!lockedToCompany && <select value={companyFilter} onChange={(event) => setCompanyFilter(event.target.value)} aria-label="Filter users by customer">
-          <option value="all">All customers</option>
+        {!lockedToCompany && <select value={companyFilter} disabled={!lockedToReseller && resellerFilter === "all"} onChange={(event) => setCompanyFilter(event.target.value)} aria-label="Filter users by customer">
+          <option value="all">{lockedToReseller || resellerFilter !== "all" ? "All customers" : "Select a reseller first"}</option>
           {companyOptions.map((item) => <option value={item.id} key={item.id}>{item.name}</option>)}
         </select>}
         {filtersActive && <button type="button" className="header-btn" onClick={() => { setRoleFilter("all"); setStatusFilter("all"); setResellerFilter("all"); setCompanyFilter("all"); onSearchChange(""); }}>Clear filters</button>}

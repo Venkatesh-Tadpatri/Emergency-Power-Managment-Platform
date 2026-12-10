@@ -8,6 +8,7 @@ from app.auth.dependencies import get_current_user
 from app.auth.permissions import can_manage_company_users, can_view_reseller
 from app.crud import company as company_crud
 from app.crud import user as crud
+from app.crud import reseller as reseller_crud
 from app.database import get_db
 from app.models.user import User, UserAssignedSite, UserAssignedSystem
 from app.services import access_notifications as notifications
@@ -52,14 +53,36 @@ def _can_manage_target(db: Session, user: User, target: User) -> bool:
     return False
 
 
-def _notify_created(target: User, inviter: User) -> tuple[bool, str]:
+def _notify_created(target: User, inviter: User, db: Session) -> tuple[bool, str]:
     name = " ".join(part for part in (target.first_name, target.last_name) if part) or target.display_name
+    customer = company_crud.get_company(db, target.company_id) if target.company_id else None
+    reseller = reseller_crud.get_reseller(db, target.reseller_id) if target.reseller_id else customer.reseller if customer else None
+    role_labels = {
+        "reseller_admin": "Reseller Admin",
+        "company_admin": "Customer Admin",
+        "system_operator": "System Operator",
+        "system_viewer": "System Viewer",
+    }
+    role_label = role_labels.get(target.role)
+    if role_label == "Reseller Admin" and reseller:
+        account_context = f"A Reseller Admin account for reseller {reseller.name} has been created for you."
+    elif role_label == "Customer Admin" and customer:
+        parent = f" under reseller {reseller.name}" if reseller else ""
+        account_context = f"A Customer Admin account for customer {customer.name}{parent} has been created for you."
+    elif role_label and customer:
+        parent = f" under reseller {reseller.name}" if reseller else ""
+        account_context = f"A {role_label} account for customer {customer.name}{parent} has been created for you."
+    elif role_label and reseller:
+        account_context = f"A {role_label} account for reseller {reseller.name} has been created for you."
+    else:
+        account_context = None
     try:
         sent = send_account_created_email(
             target.email,
             name,
             inviter.display_name or inviter.email,
             access_preassigned=target.role is not None,
+            account_context=account_context,
         )
     except EmailDeliveryError:
         return False, f"The account was created, but the email to {target.email} could not be sent. Use Resend email to try again."
@@ -160,7 +183,7 @@ def create_user(data: UserCreate, db: Session = Depends(get_db), user: User = De
         db.rollback()
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(exc)) from exc
     db.refresh(target)
-    email_sent, message = _notify_created(target, user)
+    email_sent, message = _notify_created(target, user, db)
     return UserCreateResult(user=target, email_sent=email_sent, message=message)
 
 
@@ -175,7 +198,7 @@ def resend_invite(user_id: str, db: Session = Depends(get_db), user: User = Depe
     target.invited_at = datetime.utcnow()
     db.commit()
     db.refresh(target)
-    email_sent, message = _notify_created(target, user)
+    email_sent, message = _notify_created(target, user, db)
     return UserCreateResult(user=target, email_sent=email_sent, message=message)
 
 

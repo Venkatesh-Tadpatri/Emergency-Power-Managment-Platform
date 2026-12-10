@@ -15,6 +15,7 @@ import { useSites, useSystems } from "../../queries/systems";
 import { getWorstStatus } from "../../utils/customerCardStats";
 import { COUNTRY_CODES, DEFAULT_COUNTRY } from "../auth/countryCodes";
 import { phoneDigitLimit } from "../../components/users/userFields";
+import { useCreateUser } from "../../queries/users";
 import { CONTACT_NAME_MAX, EMAIL_MAX, apiErrorMessage, companyNameError, contactNameError, joinPhone, optionalEmailError, optionalPhoneError, sanitizeContactName, splitStoredPhone } from "../../utils/contactValidation";
 
 const blank = { name: "", contact_name: "", contact_email: "", contact_phone: "", show_logo_on_reports: false };
@@ -24,7 +25,7 @@ export function ResellersList() {
   const queryClient = useQueryClient();
   const toast = useToast();
   const { data: me } = useMe(auth.isAuthenticated), { data: resellers } = useResellers(), { data: companies } = useCompanies(), { data: systems } = useSystems(), { data: sites } = useSites();
-  const create = useCreateReseller(), update = useUpdateReseller(), archive = useArchiveReseller();
+  const create = useCreateReseller(), update = useUpdateReseller(), archive = useArchiveReseller(), createUser = useCreateUser();
   const [editing, setEditing] = useState(null), [archiving, setArchiving] = useState(null), [form, setForm] = useState(blank), [logo, setLogo] = useState(null), [saveError, setSaveError] = useState(""), [phoneCountry, setPhoneCountry] = useState(DEFAULT_COUNTRY), [touched, setTouched] = useState({}), [submitted, setSubmitted] = useState(false);
   const [searchInput, setSearchInput] = useState(params.get("search") || "");
   usePageHeader("Active Resellers");
@@ -48,22 +49,36 @@ export function ResellersList() {
   };
   const visibleError = field => (submitted || touched[field]) ? validationErrors[field] : undefined;
   const touch = field => () => setTouched(current => ({ ...current, [field]: true }));
-  const isSaving = create.isPending || update.isPending;
+  const isSaving = create.isPending || update.isPending || createUser.isPending;
   const submit = async e => {
     e.preventDefault();
     if (isSaving) return;
     setSaveError("");
     setSubmitted(true);
     if (Object.values(validationErrors).some(Boolean)) { toast.error("Please fix the highlighted fields."); return; }
+    if (editing === "new" && (!form.contact_name.trim() || !form.contact_email.trim() || !form.contact_phone.trim())) { setSaveError("Primary contact name, email, and phone are required to create the reseller admin account."); toast.error("Enter the reseller admin name, email, and phone."); return; }
     const isNew = editing === "new";
     const duplicate = (resellers || []).find(r => r.id !== editing?.id && r.name.trim().toLowerCase() === form.name.trim().toLowerCase());
     if (duplicate) { const message = `A reseller named "${duplicate.name}" already exists.`; setSaveError(message); toast.error(message); return; }
     const data = {...form, name:form.name.trim().replace(/\s+/g, " "), contact_name:form.contact_name.trim().replace(/\s+/g, " ")||(isNew?undefined:""), contact_email:form.contact_email.trim()||(isNew?undefined:""), contact_phone:joinPhone(phoneCountry, form.contact_phone)||(isNew?undefined:"")};
     try {
       const saved = isNew ? await create.mutateAsync(data) : await update.mutateAsync({id:editing.id,data});
+      let accountNotice = "";
+      if (isNew) {
+        const nameParts = data.contact_name.trim().split(/\s+/);
+        const invited = await createUser.mutateAsync({
+          first_name: nameParts.shift() || data.contact_name,
+          last_name: nameParts.join(" ") || "Admin",
+          email: data.contact_email,
+          contact_number: data.contact_phone || "",
+          reseller_id: saved.id,
+          role: "reseller_admin",
+        });
+        accountNotice = invited.email_sent ? " The reseller admin account was created and the first-time login email was sent." : ` ${invited.message}`;
+      }
       if (logo) { await uploadResellerLogo(saved.id, logo); await queryClient.invalidateQueries({queryKey:["resellers"]}); }
       setEditing(null);
-      toast.success(isNew ? `Reseller "${saved.name}" created successfully.` : `Reseller "${saved.name}" updated successfully.`);
+      toast.success(isNew ? `Reseller "${saved.name}" created successfully.${accountNotice}` : `Reseller "${saved.name}" updated successfully.`);
     } catch (error) {
       const message = apiErrorMessage(error, "Unable to save the reseller. Please try again.");
       setSaveError(message);
